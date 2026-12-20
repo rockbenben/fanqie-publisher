@@ -148,6 +148,9 @@ def test_local_schedule_helpers() -> None:
     check("对应文件对齐", [f.name for f in sub_f] == ["0220_t.txt", "0221_t.txt"], str(sub_f))
     check("剩余未发章数为 2", rem == 2, str(rem))
 
+    gui_src = (ROOT / "fanqie_gui.py").read_text(encoding="utf-8")
+    check('GUI 每日循环使用 bookId 而非 ["id"]', 'self.books[idx]["id"]' not in gui_src)
+
 
 def test_skipped_volume_index_global_position() -> None:
     print("== 跳号分卷 (v.index=1,3,4) 全局位置计算 ==")

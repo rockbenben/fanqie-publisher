@@ -4275,7 +4275,7 @@ class FanqieGUI:
         except (ValueError, TypeError):
             batch_size = 2
 
-        book_id = self.books[idx]["id"]
+        book_id = self.books[idx]["bookId"]
         use_ai = self.use_ai_var.get()
         auto_vol = bool(getattr(self, "auto_vol_var", None) and self.auto_vol_var.get())
         auto_uniq = self.unique_var.get()
@@ -4284,6 +4284,11 @@ class FanqieGUI:
         max_retries = self._cfg.get("max_retries", 2)
 
         self._cancel_requested = False
+        self._install_log_handler()
+        try:
+            self._nb.select(1)
+        except Exception:
+            pass
 
         async def job():
             logger.info(
@@ -4306,6 +4311,7 @@ class FanqieGUI:
             )
 
         def after_job(res):
+            self._remove_log_handler()
             sel = res.get("selected") or []
             ok_cnt = res.get("success", 0)
             fail_cnt = res.get("failed", 0)
