@@ -126,7 +126,7 @@ print("== 多卷位置公式只能有一份 ==")
 # demo 里那两条多卷断言测的是 global_position，但生产路径曾内联同一个公式，
 # 等于断言盖不住真正跑的代码。卷偏移算错 = 全书错位，代价极大。
 check("fetch_chapter_items 走 global_position",
-      'it["pos"] = global_position(it["index"], {ordinal: acc})' in _FU)
+      'it["pos"] = global_position(it["index"], {vol_slot: acc})' in _FU)
 check("生产路径不再内联公式",
       'acc + it["index"] % VOLUME_INDEX_STRIDE' not in _FU)
 

@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -714,3 +716,255 @@ async def run_delete_chapters_session(
             return res
         finally:
             await close_browser_safely(browser)
+
+
+def compute_next_daily_run(times_str: str, now: datetime | None = None) -> datetime:
+    """根据逗号分隔的每日时间点（如 '08:00,20:00'）计算严格大于 now 的下一次触发时刻。
+
+    用于未签约作品的本地循环定时发布：今天还有未到的时间点则取今天最近的，
+    否则取明天最早的时间点。
+    """
+    from fanqie_upload import validate_times
+
+    times = validate_times(times_str)
+    if not times:
+        raise ValueError(f"无效的发布时间格式: {times_str!r}（示例: 08:00 或 08:00,20:00）")
+
+    cur = now or datetime.now()
+    parsed_hm: list[tuple[int, int]] = []
+    for t in times:
+        hh, mm = t.split(":")
+        parsed_hm.append((int(hh), int(mm)))
+    parsed_hm.sort()
+
+    for hh, mm in parsed_hm:
+        cand = cur.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if cand > cur:
+            return cand
+
+    tomorrow = cur + timedelta(days=1)
+    hh, mm = parsed_hm[0]
+    return tomorrow.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def compute_platform_max_chapter_num(items: list[dict]) -> int:
+    """从平台全卷章节列表提取当前最大章节号（空书或无数字章号时返回 0）。"""
+    from fanqie_upload import chapter_title_num
+
+    max_num = 0
+    for it in items:
+        cnum = chapter_title_num(it.get("title") or "")
+        if cnum is not None and cnum > max_num:
+            max_num = cnum
+    return max_num
+
+
+def select_next_local_chapters(
+    files: list[Path],
+    parsed: list[tuple],
+    platform_max_num: int,
+    batch_size: int,
+) -> tuple[list[Path], list[tuple], int]:
+    """按平台当前最大章号，从本地章节中选出紧接着的 batch_size 章。
+
+    返回 (选中的文件列表, 选中的解析结果列表, 选完后本地仍剩余的未发章数)。
+    严格按章号 > platform_max_num 顺序选取，避免重复发布或跳章。
+    """
+    if batch_size <= 0:
+        raise ValueError(f"每次发布章数必须为正整数，当前: {batch_size}")
+
+    pending_indices: list[int] = []
+    for idx, item in enumerate(parsed):
+        cnum_raw = item[0]
+        if cnum_raw is None:
+            continue
+        try:
+            cnum = int(cnum_raw)
+        except (TypeError, ValueError):
+            continue
+        if cnum > platform_max_num:
+            pending_indices.append(idx)
+
+    chosen = pending_indices[:batch_size]
+    remaining = max(0, len(pending_indices) - len(chosen))
+    return (
+        [files[i] for i in chosen],
+        [parsed[i] for i in chosen],
+        remaining,
+    )
+
+
+async def run_local_schedule_once(
+    directory: Path,
+    book_id: str,
+    batch_size: int,
+    *,
+    use_ai: bool = False,
+    auto_volume: bool = True,
+    auto_unique: bool = True,
+    headless: bool = False,
+    delay: int = 3,
+    max_retries: int = 2,
+    dry_run: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    err_tag_prefix: str = "local_sched",
+) -> dict:
+    """执行一轮「未签约作品本地定时发布」：自动查平台末章并立即发布后续 batch_size 章。
+
+    不依赖番茄后台的「定时发布」开关（走立即发布路径），并复用 run_creation_batch 的
+    防漏章逐章确认、自动建卷/切卷与批末对账。
+    """
+    from playwright.async_api import async_playwright
+    from fanqie_upload import (
+        NEW_CHAPTER_URL_TPL,
+        close_browser_safely,
+        create_context,
+        deduplicate_titles,
+        fetch_chapter_items,
+        get_md_files,
+        parse_md_files,
+        run_creation_batch,
+        save_auth,
+        wait_for_editor_ready,
+    )
+
+    directory = Path(directory)
+    raw_files = get_md_files(directory)
+    files, parsed = parse_md_files(raw_files)
+    if auto_unique:
+        parsed = deduplicate_titles(parsed)
+
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        page = await context.new_page()
+        try:
+            items, _seed, _vols = await fetch_chapter_items(page, book_id)
+            max_num = compute_platform_max_chapter_num(items)
+            sub_files, sub_parsed, remaining = select_next_local_chapters(
+                files, parsed, max_num, batch_size
+            )
+            if dry_run or not sub_parsed:
+                return {
+                    "platform_max": max_num,
+                    "selected": [(c[0], c[1]) for c in sub_parsed],
+                    "remaining": remaining,
+                    "success": 0,
+                    "failed": 0,
+                    "fail_list": [],
+                }
+
+            new_chapter_url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
+            await page.goto(new_chapter_url)
+            await wait_for_editor_ready(page)
+
+            target_volumes = (
+                build_target_volumes_for_files(sub_files, directory)
+                if auto_volume else None
+            )
+            success, failed, fail_list = await run_creation_batch(
+                page,
+                sub_parsed,
+                new_chapter_url,
+                book_id=book_id,
+                schedule=None,
+                is_draft=False,
+                use_ai=use_ai,
+                max_retries=max_retries,
+                delay=delay,
+                cancel_check=cancel_check,
+                progress_cb=progress_cb,
+                err_tag_fn=lambda i: f"{err_tag_prefix}_{i}",
+                target_volumes=target_volumes,
+            )
+            await save_auth(context)
+            return {
+                "platform_max": max_num,
+                "selected": [(c[0], c[1]) for c in sub_parsed],
+                "remaining": remaining,
+                "success": success,
+                "failed": failed,
+                "fail_list": fail_list,
+            }
+        finally:
+            await close_browser_safely(browser)
+
+
+async def run_local_schedule_loop(
+    directory: Path,
+    book_id: str,
+    times_str: str,
+    batch_size: int,
+    *,
+    use_ai: bool = False,
+    auto_volume: bool = True,
+    auto_unique: bool = True,
+    headless: bool = False,
+    delay: int = 3,
+    max_retries: int = 2,
+    once: bool = False,
+    dry_run: bool = False,
+) -> None:
+    """CLI 本地循环定时发布守护进程：按 times_str 每日自动接续立即发布 batch_size 章。"""
+    from fanqie_upload import log_fail_list
+
+    if dry_run or once:
+        next_dt = compute_next_daily_run(times_str)
+        logger.info(f"[本地定时] 下一次计划触发时间: {next_dt:%Y-%m-%d %H:%M}")
+        res = await run_local_schedule_once(
+            directory, book_id, batch_size,
+            use_ai=use_ai, auto_volume=auto_volume, auto_unique=auto_unique,
+            headless=headless, delay=delay, max_retries=max_retries,
+            dry_run=dry_run,
+        )
+        sel = res["selected"]
+        logger.info(
+            f"[本地定时] 平台当前末章: 第{res['platform_max']}章，"
+            f"本轮待发 {len(sel)} 章，发完后本地剩余 {res['remaining']} 章"
+        )
+        for cnum, title in sel:
+            logger.info(f"  - 第{cnum}章 {title}")
+        if dry_run:
+            logger.info("[本地定时] 当前为预览模式（--dry-run），未实际发布。")
+            return
+        logger.info(f"[本地定时] 单轮完成: 成功 {res['success']} 章，失败 {res['failed']} 章")
+        log_fail_list(res["fail_list"])
+        return
+
+    logger.info(
+        f"[本地定时] 已启动循环守护：时间点={times_str}，每次发 {batch_size} 章，"
+        f"按 Ctrl+C 可随时停止。"
+    )
+    while True:
+        next_dt = compute_next_daily_run(times_str)
+        wait_s = max(1.0, (next_dt - datetime.now()).total_seconds())
+        logger.info(
+            f"[本地定时] 下一次触发: {next_dt:%Y-%m-%d %H:%M}（约 {int(wait_s // 60)} 分钟后）"
+        )
+        while True:
+            left = (next_dt - datetime.now()).total_seconds()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(30.0, left))
+
+        logger.info(f"[本地定时] 到达 {next_dt:%Y-%m-%d %H:%M}，开始本轮自动续发…")
+        res = await run_local_schedule_once(
+            directory, book_id, batch_size,
+            use_ai=use_ai, auto_volume=auto_volume, auto_unique=auto_unique,
+            headless=headless, delay=delay, max_retries=max_retries,
+            dry_run=False,
+        )
+        if not res["selected"]:
+            logger.info("[本地定时] 本地章节已全部发布完毕，自动退出循环。")
+            return
+        logger.info(
+            f"[本地定时] 本轮完成: 成功 {res['success']} 章，失败 {res['failed']} 章，"
+            f"本地剩余 {res['remaining']} 章"
+        )
+        log_fail_list(res["fail_list"])
+        if res["failed"] > 0:
+            logger.warning("[本地定时] 本轮出现失败章节，已自动停止循环以防错位。")
+            return
+        if res["remaining"] <= 0:
+            logger.info("[本地定时] 全书已全部发布完毕，自动退出循环。")
+            return

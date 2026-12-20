@@ -90,6 +90,8 @@ DEFAULT_CONFIG = {
     "resched_filter_op": "≥",      # GUI 章节号筛选运算符 (≤/≥)
     "resched_filter_num": "1",     # GUI 章节号筛选阈值/区间表达式
     "auto_volume": True,           # 按子文件夹自动新建/切换分卷
+    "timer_daily_loop": False,     # 定时执行是否每日循环（未签约作品本地定时发布）
+    "timer_batch_size": 2,         # 每日循环每次自动接续发布的章数
 }
 
 # 平台修饰键 (macOS = Meta/Cmd, 其他 = Control)
@@ -6689,6 +6691,29 @@ def main():
     dc.add_argument("--run", action="store_true", help="真正执行删除（不可恢复；不加则仅预览）")
     dc.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
+    # local-schedule: 未签约作品本地循环定时发布（不依赖平台定时发布开关）
+    ls = sub.add_parser(
+        "local-schedule",
+        help="未签约作品本地循环定时发布（按本机时间点每日自动接续立即发布）",
+    )
+    ls.add_argument("directory", help="章节文件夹路径")
+    ls.add_argument("--book-id", required=True, help="目标作品 ID")
+    ls.add_argument("--times", default="08:00,20:00",
+                    help="每日触发时间点，多个逗号分隔，如 08:00 或 08:00,20:00")
+    ls.add_argument("--per-run", type=int, default=2,
+                    help="每次到点自动接续发布的章数（默认 2）")
+    ls.add_argument("--use-ai", action="store_true",
+                    help="勾选「稿件使用了 AI 创作」")
+    ls.add_argument("--no-auto-volume", action="store_true",
+                    help="关闭按子文件夹自动新建/切换分卷")
+    ls.add_argument("--delay", type=int, default=None,
+                    help="章节间等待秒数（默认读取 config.json）")
+    ls.add_argument("--once", action="store_true",
+                    help="立即执行一轮自动接续发布后退出（不进入循环等待）")
+    ls.add_argument("--dry-run", action="store_true",
+                    help="仅预览平台当前末章与下一轮待发章节，不实际发布")
+    ls.add_argument("--headless", action="store_true", help=_H_HEADLESS)
+
     args = parser.parse_args()
     setup_logging(LOG_FILE)
 
@@ -6721,8 +6746,33 @@ def main():
         asyncio.run(cmd_create_volumes_cli(args))
     elif args.command == "delete-chapters":
         asyncio.run(cmd_delete_chapters_cli(args))
+    elif args.command == "local-schedule":
+        asyncio.run(cmd_local_schedule_cli(args))
     else:
         parser.print_help()
+
+
+async def cmd_local_schedule_cli(args):
+    """CLI 子命令: 未签约作品本地循环定时发布。"""
+    from fanqie_ext import run_local_schedule_loop
+
+    cfg = load_config()
+    headless = args.headless or cfg.get("headless", False)
+    delay = args.delay if args.delay is not None else cfg.get("delay_between_chapters", 3)
+    await run_local_schedule_loop(
+        Path(args.directory),
+        args.book_id,
+        args.times,
+        args.per_run,
+        use_ai=args.use_ai or cfg.get("use_ai", False),
+        auto_volume=(not args.no_auto_volume) and cfg.get("auto_volume", True),
+        auto_unique=cfg.get("auto_unique", True),
+        headless=headless,
+        delay=delay,
+        max_retries=cfg.get("max_retries", 2),
+        once=args.once,
+        dry_run=args.dry_run,
+    )
 
 
 async def cmd_create_volumes_cli(args):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,7 +109,9 @@ def test_dir_inference_and_file_mapping() -> None:
 def test_config_and_cli_smoke() -> None:
     print("== 默认配置与 CLI 子命令冒烟 ==")
     check("DEFAULT_CONFIG 包含 auto_volume=True", fu.DEFAULT_CONFIG.get("auto_volume") is True)
-    for subcmd in ("create-volumes", "delete-chapters", "upload"):
+    check("DEFAULT_CONFIG 包含 timer_daily_loop=False", fu.DEFAULT_CONFIG.get("timer_daily_loop") is False)
+    check("DEFAULT_CONFIG 包含 timer_batch_size=2", fu.DEFAULT_CONFIG.get("timer_batch_size") == 2)
+    for subcmd in ("create-volumes", "delete-chapters", "local-schedule", "upload"):
         cp = subprocess.run(
             [sys.executable, str(ROOT / "fanqie_upload.py"), subcmd, "-h"],
             capture_output=True,
@@ -119,6 +122,31 @@ def test_config_and_cli_smoke() -> None:
         check(f"子命令 {subcmd} -h 退出码 0", cp.returncode == 0, cp.stderr)
         if subcmd == "upload":
             check("upload -h 包含 --no-auto-volume", "--no-auto-volume" in cp.stdout)
+
+
+def test_local_schedule_helpers() -> None:
+    print("== 未签约作品本地循环定时纯函数 ==")
+    now = datetime(2026, 12, 20, 10, 30)
+    nxt1 = fe.compute_next_daily_run("08:00,20:00", now=now)
+    check("当天仍有未到时间点 -> 当天 20:00", nxt1 == datetime(2026, 12, 20, 20, 0), str(nxt1))
+
+    now_late = datetime(2026, 12, 20, 20, 0)
+    nxt2 = fe.compute_next_daily_run("08:00,20:00", now=now_late)
+    check("当天时间点已过 -> 明日 08:00", nxt2 == datetime(2026, 12, 21, 8, 0), str(nxt2))
+
+    max_n = fe.compute_platform_max_chapter_num([
+        {"title": "第95章 暗纹发烫了"},
+        {"title": "第219章 凡铁黑剑"},
+        {"title": "序章"},
+    ])
+    check("平台最大章号提取为 219", max_n == 219, str(max_n))
+
+    files = [Path(f"{n:04d}_t.txt") for n in (218, 219, 220, 221, 222, 223)]
+    parsed = [(str(n), f"标题{n}", "正文") for n in (218, 219, 220, 221, 222, 223)]
+    sub_f, sub_p, rem = fe.select_next_local_chapters(files, parsed, 219, 2)
+    check("续选紧接着的 2 章 (220, 221)", [c[0] for c in sub_p] == ["220", "221"], str(sub_p))
+    check("对应文件对齐", [f.name for f in sub_f] == ["0220_t.txt", "0221_t.txt"], str(sub_f))
+    check("剩余未发章数为 2", rem == 2, str(rem))
 
 
 def test_skipped_volume_index_global_position() -> None:
@@ -140,6 +168,7 @@ def main() -> None:
     test_volume_names_match()
     test_dir_inference_and_file_mapping()
     test_config_and_cli_smoke()
+    test_local_schedule_helpers()
     test_skipped_volume_index_global_position()
     print("\nALL PASSED")
 

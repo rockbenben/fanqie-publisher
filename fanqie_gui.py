@@ -1272,6 +1272,26 @@ class FanqieGUI:
         self.btn_timer = ttk.Button(
             row_timer, text="启动定时", command=self._toggle_timer)
         self.btn_timer.pack(side="left", padx=(0, 8))
+        # 每日循环（未签约作品本地定时发布）：到点自动查平台末章，立即发布后续 N 章并约好明天同一时刻
+        self.timer_daily_var = tk.BooleanVar(
+            value=bool(self._cfg.get("timer_daily_loop", False)))
+        self.chk_timer_daily = ttk.Checkbutton(
+            row_timer, text="每日循环", variable=self.timer_daily_var)
+        self.chk_timer_daily.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(
+            self.chk_timer_daily,
+            "专为未签约（无平台定时发布开关）作品设计：\n"
+            "到点自动查平台当前末章，往后立即发布 N 章（支持自动建卷/切卷），\n"
+            "发完后自动把下一次执行时间推进到明天同一时刻，持续日更。")
+        self.timer_daily_var.trace_add("write", lambda *_: self._schedule_config_save())
+        ttk.Label(row_timer, text="每次").pack(side="left")
+        self.timer_batch_var = tk.StringVar(
+            value=str(max(1, min(20, int(self._cfg.get("timer_batch_size", 2) or 2)))))
+        self.spn_timer_batch = ttk.Spinbox(
+            row_timer, from_=1, to=20, width=3, textvariable=self.timer_batch_var)
+        self.spn_timer_batch.pack(side="left", padx=2)
+        self.timer_batch_var.trace_add("write", lambda *_: self._schedule_config_save())
+        ttk.Label(row_timer, text="章").pack(side="left")
         # 状态与说明同挂第二行：窄窗口下第一行放不下「输入框+按钮+状态」，
         # 状态会被裁成半截（此前 1060px 宽时只剩「定」字）。
         row_timer2 = ttk.Frame(frm_timer)
@@ -1280,7 +1300,7 @@ class FanqieGUI:
             row_timer2, text="未启动", foreground=CLR_INK_SOFT)
         self.lbl_timer_status.pack(side="left")
         ttk.Label(row_timer2, style="Cap.TLabel",
-                  text="· 到点自动执行一次").pack(
+                  text="· 勾「每日循环」可替未签约作品持续日更").pack(
                       side="left", padx=(6, 0))
 
         # --- 5. 章节预览 / 运行日志（选项卡） ---
@@ -2160,6 +2180,13 @@ class FanqieGUI:
             self._cfg["auto_continue"] = self.autocont_var.get()
         if hasattr(self, "auto_vol_var"):
             self._cfg["auto_volume"] = self.auto_vol_var.get()
+        if hasattr(self, "timer_daily_var"):
+            self._cfg["timer_daily_loop"] = self.timer_daily_var.get()
+        if hasattr(self, "timer_batch_var"):
+            try:
+                self._cfg["timer_batch_size"] = max(1, min(20, int(self.timer_batch_var.get().strip())))
+            except (ValueError, TypeError):
+                pass
         if hasattr(self, "days_ahead_var"):
             raw = self.days_ahead_var.get().strip()
             self._cfg["days_ahead"] = int(raw) if raw.isdigit() else None
@@ -4109,16 +4136,20 @@ class FanqieGUI:
                     + "\n  · ".join(issues)
                     + "\n\n请在执行时间前处理。仍要启动定时吗？"):
                 return
+        self._arm_timer(target)
+        logger.info(
+            f"[定时] 已启动，将于 {target:%Y-%m-%d %H:%M} 自动执行"
+            f"（模式={self.mode_var.get()}）。请保持程序运行。")
+        self._timer_tick()
+
+    def _arm_timer(self, target):
+        """进入定时倒计时态（_start_timer 与每日循环续约共用）。"""
         self._timer_target = target
         self.timer_enabled = True
         self._timer_prerefresh_done = False
         self.btn_timer.configure(text="取消定时")
         self.ent_timer.configure(state="disabled")
         self._save_config()
-        logger.info(
-            f"[定时] 已启动，将于 {target:%Y-%m-%d %H:%M} 自动执行"
-            f"（模式={self.mode_var.get()}）。请保持程序运行。")
-        self._timer_tick()
 
     def _stop_timer(self, triggered=False):
         self.timer_enabled = False
@@ -4182,7 +4213,14 @@ class FanqieGUI:
         # 自动放行，而操作模式随时可以在右边一格单选里改掉 —— 只报倒计时，用户
         # 无从知道armed 的到底是「定时发布 12 章」还是「修改内容 5291 章」。
         # 每秒刷新一次，所以改完模式这行立刻跟着变。
-        what = MODE_LABELS.get(self.mode_var.get(), "")
+        if getattr(self, "timer_daily_var", None) and self.timer_daily_var.get():
+            try:
+                _bs = max(1, min(20, int(self.timer_batch_var.get().strip())))
+            except (ValueError, TypeError):
+                _bs = 2
+            what = f"每日循环（续发 {_bs} 章）"
+        else:
+            what = MODE_LABELS.get(self.mode_var.get(), "")
         prefix = "🔄 已刷新目录 ｜ " if self._timer_prerefresh_done else ""
         self.lbl_timer_status.configure(
             text=f"⏰ {prefix}倒计时 {self._fmt_hms(remaining)} → {what}",
@@ -4190,10 +4228,13 @@ class FanqieGUI:
         self._timer_after_id = self.root.after(1000, self._timer_tick)
 
     def _trigger_scheduled_run(self):
-        """定时到点：自动执行一次当前界面配置的操作。"""
+        """定时到点：若勾选「每日循环」则走未签约本地自动续发，否则执行一次当前模式。"""
         if self.uploading:
             # 正常路径下 _timer_tick 已拦截忙碌情况；此处为防御性兜底。
             logger.info("[定时] 触发时已有任务在运行，本次跳过。")
+            return
+        if getattr(self, "timer_daily_var", None) and self.timer_daily_var.get():
+            self._trigger_daily_loop_run()
             return
         # 先装好日志面板 handler，确保无人值守时的诊断信息（含校验失败原因）可见。
         # 任务真正启动后由 _on_upload/_upload_done 接管 handler 生命周期；
@@ -4213,6 +4254,92 @@ class FanqieGUI:
                     text="⚠️ 已触发但未启动（见日志）", foreground="red")
                 logger.info("[定时] 本次未启动任务（请检查上方日志中的原因）。")
                 self._remove_log_handler()
+
+    def _trigger_daily_loop_run(self):
+        """未签约作品每日循环定时发布：自动查平台末章，立即发布后续 N 章并预约明日同一时刻。"""
+        from fanqie_ext import run_local_schedule_once
+
+        anchor = self._timer_target or datetime.now()
+        idx = self.cmb_book.current()
+        if not AUTH_FILE.exists() or idx < 0 or idx >= len(self.books):
+            logger.warning("[每日循环] 未登录或未选择作品，循环已停止。")
+            self.lbl_timer_status.configure(text="⚠️ 未登录或未选作品", foreground="red")
+            return
+        cdir = Path(self.dir_var.get().strip())
+        if not cdir.is_dir():
+            logger.warning("[每日循环] 章节文件夹无效，循环已停止。")
+            self.lbl_timer_status.configure(text="⚠️ 章节目录无效", foreground="red")
+            return
+        try:
+            batch_size = max(1, min(20, int(self.timer_batch_var.get().strip())))
+        except (ValueError, TypeError):
+            batch_size = 2
+
+        book_id = self.books[idx]["id"]
+        use_ai = self.use_ai_var.get()
+        auto_vol = bool(getattr(self, "auto_vol_var", None) and self.auto_vol_var.get())
+        auto_uniq = self.unique_var.get()
+        hl = self.headless_var.get()
+        delay = self._cfg.get("delay_between_chapters", 3)
+        max_retries = self._cfg.get("max_retries", 2)
+
+        self._cancel_requested = False
+
+        async def job():
+            logger.info(
+                f"[每日循环] 到达 {anchor:%Y-%m-%d %H:%M}，开始自动续发 {batch_size} 章（立即发布）…"
+            )
+            return await run_local_schedule_once(
+                cdir,
+                book_id,
+                batch_size,
+                use_ai=use_ai,
+                auto_volume=auto_vol,
+                auto_unique=auto_uniq,
+                headless=hl,
+                delay=delay,
+                max_retries=max_retries,
+                dry_run=False,
+                cancel_check=lambda: self._cancel_requested,
+                progress_cb=lambda done, tot: self._after(0, self._update_progress, done, tot),
+                err_tag_prefix="daily_loop",
+            )
+
+        def after_job(res):
+            sel = res.get("selected") or []
+            ok_cnt = res.get("success", 0)
+            fail_cnt = res.get("failed", 0)
+            rem = res.get("remaining", 0)
+            cancelled = self._cancel_requested
+            if not sel:
+                logger.info("[每日循环] 本地章节已全部发布完毕，自动停止循环。")
+                self.lbl_timer_status.configure(
+                    text="✅ 全书已发完（每日循环结束）", foreground="green")
+                return
+            if cancelled or fail_cnt > 0:
+                reason = "用户取消" if cancelled else f"有 {fail_cnt} 章失败"
+                logger.warning(f"[每日循环] 本轮成功 {ok_cnt} 章，因{reason}停止循环（见日志）。")
+                self.lbl_timer_status.configure(
+                    text=f"⚠️ 循环已停 · 成功 {ok_cnt} 失败 {fail_cnt}", foreground="red")
+                return
+            if rem <= 0:
+                logger.info(f"[每日循环] 本轮成功 {ok_cnt} 章，全书已全部发布完毕！")
+                self.lbl_timer_status.configure(
+                    text=f"✅ 全书已发完（本轮 +{ok_cnt} 章）", foreground="green")
+                return
+            # 预约明天同一时刻继续下一轮
+            next_dt = anchor + timedelta(days=1)
+            while next_dt <= datetime.now():
+                next_dt += timedelta(days=1)
+            self.timer_time_var.set(next_dt.strftime("%Y-%m-%d %H:%M"))
+            self._arm_timer(next_dt)
+            logger.info(
+                f"[每日循环] 本轮成功 {ok_cnt} 章（剩余 {rem} 章），"
+                f"已自动预约下次：{next_dt:%Y-%m-%d %H:%M}"
+            )
+            self._timer_tick()
+
+        self._run_tool_task(job, after_job)
 
     # -----------------------------------------------------------------------
     # 上传

@@ -131,7 +131,9 @@ Windows 下环境就绪时**不弹命令行窗口**，只出 GUI；需要装东�
 
 ### 定时执行
 
-填执行时间（`YYYY-MM-DD HH:MM`）点「启动定时」，到点自动执行当前所选模式，仅触发一次。启动前会检查登录状态、有没有选作品、有没有可操作章节。到点时若已有任务在跑会等它空闲，不丢弃本次定时；触发前约 60 秒会自动刷新一次章节目录。定时期间请保持程序运行。
+填执行时间（`YYYY-MM-DD HH:MM`）点「启动定时」，到点自动执行当前所选模式，默认仅触发一次。启动前会检查登录状态、有没有选作品、有没有可操作章节。到点时若已有任务在跑会等它空闲，不丢弃本次定时；触发前约 60 秒会自动刷新一次章节目录。定时期间请保持程序运行。
+
+- **每日循环（未签约作品本地定时发布）**：番茄未签约作品后台不开放「定时发布」开关时，可勾选「每日循环」并设好「每次 N 章」。到点后工具自动查询平台当前末章，走「立即发布」连续发布后续 N 章（同样支持自动建卷/切卷与逐章确认），发完自动把下一次执行时间推进到明天同一时刻，直至全书发完或遇失败自动停机。命令行对等子命令见 `local-schedule`。
 
 ## 章节顺序与缺口
 
@@ -354,6 +356,10 @@ python fanqie_upload.py create-volumes --book-id <ID> --names 争命,魔心 --ru
 # 按章节号范围倒序批量删章（默认仅预览，加 --run 才真正删除，不可恢复）
 python fanqie_upload.py delete-chapters --book-id <ID> --chapters 96-188 --volume 第一卷
 python fanqie_upload.py delete-chapters --book-id <ID> --chapters 96-188 --volume 第一卷 --run
+
+# 未签约作品本地循环定时发布（不依赖平台定时开关，按本机时间点每日自动续发）
+python fanqie_upload.py local-schedule ./chapters --book-id <ID> --times 08:00,20:00 --per-run 2 --dry-run
+python fanqie_upload.py local-schedule ./chapters --book-id <ID> --times 08:00,20:00 --per-run 2 --use-ai
 ```
 
 `remap` / `clean-drafts` **默认只预览**，加 `--run` 才真写。`remap` 另有 `--include-published`（**连已发布的章一起改**，用于修已公开段的顺序错位；不改它就只动未公开章）、`--only N`（灰度改一个）、`--range A-B`、`--limit N`、`--safety-minutes N`（跳过 N 分钟内就要发布的章，默认 60）。闭环**默认自动用真实正文解开**（本地末尾后的未发布章，一个闭环一份）；`--no-buffer` 改成不解、整环跳过并报出来，`--buffer-chapter N|auto` 指定用哪一章，`--buffer-file PATH` 用自己写的真实文本文件（不剧透）。`clean-drafts` 的 `--force` 可跳过安全检查强删，**草稿删掉没有回收站**，只在确认那些本地找不到源文件的草稿确实不要了再用。
@@ -382,6 +388,8 @@ python fanqie_upload.py delete-chapters --book-id <ID> --chapters 96-188 --volum
 | `days_ahead` | 自动接续只补到「今天 + N 天」；`null` = 全排上 | `null` |
 | `auto_unique` | 是否自动处理重名章节 | `true` |
 | `auto_volume` | 是否按子文件夹自动新建/切换分卷 | `true` |
+| `timer_daily_loop` | 定时执行是否开启每日循环（未签约作品本地定时发布） | `false` |
+| `timer_batch_size` | 每日循环每次自动接续发布的章数 | `2` |
 | `use_ai` | 是否申报「使用 AI 创作」 | `false` |
 
 GUI 还会往这里写几个纯界面状态（`timer_time`、`resched_filter_*`）用于恢复上次的选择，不需要手工编辑。
