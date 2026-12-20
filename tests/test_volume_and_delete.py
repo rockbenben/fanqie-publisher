@@ -121,11 +121,26 @@ def test_config_and_cli_smoke() -> None:
             check("upload -h 包含 --no-auto-volume", "--no-auto-volume" in cp.stdout)
 
 
+def test_skipped_volume_index_global_position() -> None:
+    print("== 跳号分卷 (v.index=1,3,4) 全局位置计算 ==")
+    # 模拟删过第 2 卷后，平台 volume.index 跳号为 1, 3, 4，
+    # 对应 vol_slot = 0, 2, 3（章节 index 分别为 1..95, 20001..20116, 30001）
+    p1 = fu.global_position(95, {0: 0})
+    p2 = fu.global_position(20001, {2: 95})
+    p3 = fu.global_position(20116, {2: 95})
+    p4 = fu.global_position(30001, {3: 211})
+    check("卷1 末章 pos=95", p1 == 95, str(p1))
+    check("跳号卷2 首章 pos=96", p2 == 96, str(p2))
+    check("跳号卷2 末章 pos=211", p3 == 211, str(p3))
+    check("跳号卷3 首章 pos=212", p4 == 212, str(p4))
+
+
 def main() -> None:
     test_extract_pure_volume_name()
     test_volume_names_match()
     test_dir_inference_and_file_mapping()
     test_config_and_cli_smoke()
+    test_skipped_volume_index_global_position()
     print("\nALL PASSED")
 
 

@@ -3387,6 +3387,14 @@ async def fetch_chapter_items(page, book_id):
         items, acc = [], 0
         targets = vols or [None]
         for ordinal, v in enumerate(targets):
+            # 2026-12-20 实测确认：番茄后台删过分卷后，volume_list 的 index 会跳号
+            # （例如 1, 3, 4），章节 index 仍按 (v["index"] - 1) * 10000 + 卷内位置 编码
+            # （对应 0, 20001..20116, 30001），而不是紧密枚举下标 ordinal (0, 1, 2)。
+            vol_slot = (
+                int(v["index"]) - 1
+                if (v is not None and isinstance(v.get("index"), int) and v["index"] >= 1)
+                else ordinal
+            )
             # volume_id=\d* 兼容空参数值（\d+ 匹配不上会静默抓成当前卷）
             url = ch_url if v is None else re.sub(
                 r"volume_id=\d*", f"volume_id={v['volume_id']}", ch_url, count=1)
@@ -3395,10 +3403,10 @@ async def fetch_chapter_items(page, book_id):
                 raise RuntimeError(f"抓取章节列表失败: {res['error']}")
             got = res.get("items") or []
             bad = [it["index"] for it in got
-                   if it["index"] // VOLUME_INDEX_STRIDE != ordinal]
+                   if it["index"] // VOLUME_INDEX_STRIDE != vol_slot]
             if bad:
                 raise RuntimeError(
-                    f"卷{ordinal + 1} 抓回的 index 不符（如 {bad[:3]}），"
+                    f"卷{ordinal + 1} 抓回的 index 不符（如 {bad[:3]}，期望槽位 {vol_slot}），"
                     f"疑似 volume_id 替换未生效或平台编号规则已变——中止以防错位")
             if v is not None and got and len(got) != (v.get("item_count") or len(got)):
                 logger.warning(f"  卷「{v.get('volume_name')}」抓到 {len(got)} 章，"
@@ -3406,7 +3414,7 @@ async def fetch_chapter_items(page, book_id):
             for it in got:
                 # 走 global_position 而不是内联公式: demo 里的多卷断言测的就是它，
                 # 内联一份等于断言盖不住生产路径（卷偏移算错=全书错位，代价极大）
-                it["pos"] = global_position(it["index"], {ordinal: acc})
+                it["pos"] = global_position(it["index"], {vol_slot: acc})
                 if v is not None:
                     it["volume_id"] = v.get("volume_id")
                     it["volume_name"] = v.get("volume_name")
