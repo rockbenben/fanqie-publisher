@@ -126,6 +126,17 @@ BTN_AUDIT = "检查缺口"
 BTN_FIX_SCHED = "修复排期…"
 BTN_REMAP = "章节重排…"
 BTN_CLEAN = "清空草稿箱…"
+BTN_CREATE_VOL = "新建分卷…"
+BTN_DEL_CHAPTERS = "批量删章…"
+
+TIP_CREATE_VOL = (
+    "什么时候用：手动补建下一个分卷（注意：番茄同一时间仅允许存在 1 个空白分卷，\n"
+    "不能一次建多个空卷；日常上传推荐直接勾选「自动建卷/切卷」，传到新卷首章时会自动新建）。"
+)
+TIP_DEL_CHAPTERS = (
+    "什么时候用：传错了分卷或需要批量删掉某一段章节（如 96-188）。\n"
+    "会先拉取平台真实章节预览，二次确认后按章号倒序逐章删除（不可恢复）。"
+)
 # 四颗维护按钮的悬停提示。每条第一句统一是「什么时候用：」——这是回答
 # 「这四个我该点哪个」的地方。写成常量而不是就地写字符串，是为了能被
 # 测试直接读出来守（见 tests/test_button_ux.py）。
@@ -992,6 +1003,15 @@ class FanqieGUI:
             row_opt, text="按修改日期筛选",
             variable=self.filter_var,
             command=self._on_filter_toggle).pack(side="left", padx=(16, 0))
+        # 分卷与删章按钮放在「作品与章节」卡片选项行右侧，不挤占底栏进度条宽度预算
+        self.btn_del_chapters = ttk.Button(
+            row_opt, text=BTN_DEL_CHAPTERS, command=self._on_tool_delete_chapters)
+        self.btn_del_chapters.pack(side="right", padx=(6, 0))
+        self._attach_tooltip(self.btn_del_chapters, TIP_DEL_CHAPTERS)
+        self.btn_create_vol = ttk.Button(
+            row_opt, text=BTN_CREATE_VOL, command=self._on_tool_create_volumes)
+        self.btn_create_vol.pack(side="right")
+        self._attach_tooltip(self.btn_create_vol, TIP_CREATE_VOL)
 
         # 筛选选项行（勾选后展开）
         row_filter = ttk.Frame(frm_dir)
@@ -1085,6 +1105,16 @@ class FanqieGUI:
             row_opts2, text="后台静默运行", variable=self.headless_var)
         self.chk_headless.pack(side="left", padx=6)
         self.headless_var.trace_add("write", lambda *_: self._schedule_config_save())
+
+        self.auto_vol_var = tk.BooleanVar(value=bool(self._cfg.get("auto_volume", True)))
+        self.chk_auto_vol = ttk.Checkbutton(
+            row_opts2, text="自动建卷/切卷", variable=self.auto_vol_var)
+        self.chk_auto_vol.pack(side="left", padx=6)
+        self._attach_tooltip(
+            self.chk_auto_vol,
+            "勾选后，上传分卷子文件夹里的章节时会自动检查编辑器当前分卷：\n"
+            "若不匹配则自动切换；若平台尚未建该分卷则自动新建并切过去。")
+        self.auto_vol_var.trace_add("write", lambda *_: self._schedule_config_save())
         # 「排到 N 天后」挂在选项第二行（挨着「后台静默运行」），不挂起始日期行：
         # 起始日期行已经有两组控件，窄窗口下第一个被挤掉的就是它。
         # （「接着上次往后排」在选项第一行——它和「排到 N 天后」是同一件事的
@@ -2128,6 +2158,8 @@ class FanqieGUI:
             self._cfg["headless"] = self.headless_var.get()
         if hasattr(self, "autocont_var"):
             self._cfg["auto_continue"] = self.autocont_var.get()
+        if hasattr(self, "auto_vol_var"):
+            self._cfg["auto_volume"] = self.auto_vol_var.get()
         if hasattr(self, "days_ahead_var"):
             raw = self.days_ahead_var.get().strip()
             self._cfg["days_ahead"] = int(raw) if raw.isdigit() else None
@@ -2232,7 +2264,8 @@ class FanqieGUI:
         # 检查缺口按钮：任务进行中禁用（避免同开第二个浏览器、并发写 AUTH_FILE）
         if hasattr(self, "btn_audit"):
             self.btn_audit.configure(state=ctrl_state)
-        for _b in ("btn_remap", "btn_clean", "btn_fix_sched"):
+        for _b in ("btn_remap", "btn_clean", "btn_fix_sched",
+                   "btn_create_vol", "btn_del_chapters"):
             if hasattr(self, _b):
                 getattr(self, _b).configure(state=ctrl_state)
         for rb in self._mode_radios:
@@ -4368,6 +4401,14 @@ class FanqieGUI:
                         self._after(0, self._upload_done, 0, 0)
                         return
 
+                    # 按子文件夹自动推断每章所属目标分卷（勾选「自动建卷/切卷」时生效）
+                    target_volumes = None
+                    if getattr(self, "auto_vol_var", None) and self.auto_vol_var.get():
+                        from fanqie_ext import build_target_volumes_for_files
+                        base_dir_str = self.dir_var.get().strip()
+                        base_dir_path = Path(base_dir_str) if base_dir_str else None
+                        target_volumes = build_target_volumes_for_files(files, base_dir_path)
+
                     # 批次循环与收尾对账在共用执行器里（CLI 同一份实现），
                     # GUI 只注入取消检查与进度回调。
                     success, failed, fail_list = await run_creation_batch(
@@ -4379,7 +4420,8 @@ class FanqieGUI:
                         cancel_check=lambda: self._cancel_requested,
                         progress_cb=lambda done, tot: self._after(
                             0, self._update_progress, done, tot),
-                        err_tag_fn=lambda i: f"gui_{i}")
+                        err_tag_fn=lambda i: f"gui_{i}",
+                        target_volumes=target_volumes)
 
                     await save_auth(context)
                     await close_browser_safely(browser)
@@ -5084,6 +5126,203 @@ class FanqieGUI:
                 return done, after
             finally:
                 await close_browser_safely(browser)
+
+    def _on_tool_create_volumes(self):
+        """弹窗读取本地子文件夹分卷名，支持编辑后一键在番茄后台补齐缺失分卷。"""
+        book_id = self._tool_precheck()
+        if not book_id:
+            return
+        from fanqie_ext import infer_volume_names_from_dir, run_create_volumes_session
+
+        cdir = self._chapters_dir_for_tools()
+        default_vols = infer_volume_names_from_dir(cdir) if cdir else []
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("自动新建分卷")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text="每行一个纯分卷名（番茄会自动加「第X卷：」前缀，已存在的卷会自动跳过）："
+        ).pack(anchor="w", pady=(0, 6))
+
+        txt = scrolledtext.ScrolledText(frm, width=42, height=11)
+        txt.pack(fill="both", expand=True)
+        if default_vols:
+            txt.insert("1.0", "\n".join(default_vols))
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(10, 0))
+
+        def _collect() -> list[str]:
+            raw = txt.get("1.0", "end").strip()
+            return [s.strip() for s in re.split(r"[\r\n,，;]+", raw) if s.strip()]
+
+        def _run_create(dry_run: bool):
+            names = _collect()
+            if not names:
+                messagebox.showwarning("提示", "请至少输入一个分卷名。", parent=dlg)
+                return
+            dlg.destroy()
+            hl = self.headless_var.get()
+
+            async def job():
+                return await run_create_volumes_session(
+                    book_id, names, dry_run=dry_run, headless=hl)
+
+            def done_cb(res):
+                existing = res.get("existing") or []
+                to_create = res.get("to_create") or []
+                created = res.get("created") or []
+                after = res.get("after") or []
+                lines = [
+                    "自动新建分卷" + ("（预览）" if dry_run else "（已完成）"),
+                    "=" * 60,
+                    f"平台已有分卷 ({len(existing)})：" + ("、".join(existing) or "无"),
+                    f"待新建分卷 ({len(to_create)})：" + ("、".join(to_create) or "无（均已存在）"),
+                ]
+                if not dry_run:
+                    lines.append(f"本次新建 ({len(created)})：" + ("、".join(created) or "无"))
+                    lines.append(f"当前平台分卷 ({len(after)})：" + ("、".join(after) or "无"))
+                self._set_preview("\n".join(lines))
+                if dry_run:
+                    if not to_create:
+                        self._notify("info", "无需新建", "输入的分卷在平台上都已存在。")
+                    else:
+                        self._notify(
+                            "info", "分卷预览完成",
+                            f"将新建 {len(to_create)} 个分卷：\n" + "、".join(to_create))
+                else:
+                    self._notify(
+                        "info", "分卷新建完成",
+                        f"本次新建 {len(created)} 个分卷，平台现有 {len(after)} 个分卷。")
+
+            self._set_preview("正在读取/新建分卷…")
+            self._run_tool_task(job, done_cb)
+
+        ttk.Button(btns, text="仅预览", command=lambda: _run_create(True)).pack(side="left")
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="立即新建", command=lambda: _run_create(False)).pack(side="right", padx=(0, 6))
+
+    def _on_tool_delete_chapters(self):
+        """弹窗输入章节号范围（如 96-188），先预览再二次确认后倒序批量删除。"""
+        book_id = self._tool_precheck()
+        if not book_id:
+            return
+        from fanqie_ext import run_delete_chapters_session
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("批量删除章节")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="要删除的章节号范围（如 96-188 或 180,185-188）：").pack(anchor="w")
+        spec_var = tk.StringVar(value="")
+        ent_spec = ttk.Entry(frm, textvariable=spec_var, width=36)
+        ent_spec.pack(fill="x", pady=(4, 10))
+        ent_spec.focus_set()
+
+        ttk.Label(frm, text="限定分卷（可选，留空表示全卷匹配；如 争命 或 第一卷：争命）：").pack(anchor="w")
+        vol_var = tk.StringVar(value="")
+        ttk.Entry(frm, textvariable=vol_var, width=36).pack(fill="x", pady=(4, 10))
+
+        ttk.Label(
+            frm,
+            text="说明：会先拉取平台章节列表预览，再由你二次确认。\n确认后按章号从大到小倒序删除，删除后不可恢复。",
+            foreground=CLR_INK_SOFT
+        ).pack(anchor="w", pady=(0, 10))
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+
+        def _start_survey():
+            spec = spec_var.get().strip()
+            vol = vol_var.get().strip() or None
+            if not parse_chapter_spec(spec):
+                messagebox.showwarning(
+                    "格式错误", "请输入有效的章节号范围，例如：96-188 或 180,185-188", parent=dlg)
+                return
+            dlg.destroy()
+            hl = self.headless_var.get()
+
+            async def survey():
+                return await run_delete_chapters_session(
+                    book_id, spec, volume_name=vol, dry_run=True, headless=hl)
+
+            def after_survey(res):
+                matched = res.get("matched") or []
+                total_fetched = res.get("total_fetched", 0)
+                seen_vols = res.get("seen_volumes") or []
+                if not matched:
+                    vol_hint = ("、".join(seen_vols) if seen_vols else "无")
+                    detail = (
+                        f"批量删章预览：范围 {spec}"
+                        + (f"（限定分卷: {vol}）" if vol else "")
+                        + f" 未匹配到任何平台章节。\n"
+                        f"平台共拉取到 {total_fetched} 章；当前有章节的分卷：{vol_hint}"
+                    )
+                    self._set_preview(detail)
+                    self._notify("info", "未匹配到章节", detail)
+                    return
+
+                preview_lines = [
+                    f"批量删章预览（共 {len(matched)} 章，按倒序删除）",
+                    "=" * 60,
+                ]
+                for ch in matched[:25]:
+                    preview_lines.append(
+                        f"  - {ch['title']}  [卷: {ch['volume_name'] or '默认'}]")
+                if len(matched) > 25:
+                    preview_lines.append(
+                        f"  … 其余 {len(matched) - 25} 章略"
+                        f"（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
+                self._set_preview("\n".join(preview_lines))
+
+                confirm_msg = (
+                    f"即将按倒序删除以下 {len(matched)} 个章节：\n"
+                    f"范围：第 {matched[-1]['chapter_num']} 章 ～ 第 {matched[0]['chapter_num']} 章\n"
+                    f"首条：{matched[0]['title']}\n"
+                    f"末条：{matched[-1]['title']}\n\n"
+                    f"⚠ 删除不可恢复（且当月打卡字数不计入）！确定继续吗？"
+                )
+                if not self._ask_yes_no("确认批量删除章节", confirm_msg):
+                    return
+
+                self._cancel_requested = False
+
+                async def run_del():
+                    return await run_delete_chapters_session(
+                        book_id, spec, volume_name=vol, dry_run=False,
+                        delay=1.2, headless=hl,
+                        cancel_check=lambda: self._cancel_requested,
+                        progress_cb=lambda done, tot: self._after(
+                            0, self._update_progress, done, tot))
+
+                def after_del(out):
+                    d_ok = len(out.get("deleted") or [])
+                    d_fail = len(out.get("failed") or [])
+                    cancelled = out.get("cancelled", False)
+                    status = "已取消" if cancelled else "删除完成"
+                    self._notify(
+                        "info" if d_fail == 0 else "warning",
+                        f"批量删章{status}",
+                        f"成功删除 {d_ok} 章，失败 {d_fail} 章。\n详细记录见下方「运行日志」。")
+
+                self._run_tool_task(run_del, after_del)
+
+            self._set_preview(f"正在查询平台章节（范围 {spec}）…")
+            self._run_tool_task(survey, after_survey)
+
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="下一步：预览清单", command=_start_survey).pack(side="right", padx=(0, 6))
 
     # --- 章节重排（复用 CLI，先预览再执行）----------------------------------
     def _on_tool_remap(self):

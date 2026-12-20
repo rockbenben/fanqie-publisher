@@ -89,6 +89,7 @@ DEFAULT_CONFIG = {
     "resched_filter_on": False,    # GUI 按章节号筛选 开关
     "resched_filter_op": "≥",      # GUI 章节号筛选运算符 (≤/≥)
     "resched_filter_num": "1",     # GUI 章节号筛选阈值/区间表达式
+    "auto_volume": True,           # 按子文件夹自动新建/切换分卷
 }
 
 # 平台修饰键 (macOS = Meta/Cmd, 其他 = Control)
@@ -4698,7 +4699,7 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                              schedule=None, is_draft=False, use_ai=False,
                              max_retries=2, delay=3,
                              cancel_check=None, progress_cb=None,
-                             err_tag_fn=None):
+                             err_tag_fn=None, target_volumes=None):
     """新建类批次（定时发布 / 立即发布 / 存草稿）的完整执行循环。
 
     这段循环就是当初 748 章漏 151 章的那条路径。它曾在 CLI 和 GUI 各写一份
@@ -4741,10 +4742,12 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
     # max_retries=0 时直接失败——而新建类是失败即停，整批当场中止。
     on_editor = True
     tail_vol = None        # 新章追加到的那一卷（全书最后一卷）；单卷书为 None
+    known_vols: list[dict] = []
     if not is_draft and not sig_urls:
         try:
             _, _seed, _vols = await fetch_chapter_items(page, book_id)
             on_editor = False      # fetch_chapter_items 内部 goto 了 chapter-manage
+            known_vols = list(_vols or [])
             if _vols and len(_vols) > 1:
                 # 章节列表接口一次只回一卷，而签名里烘的是 chapter-manage
                 # 当时看的那一卷。不指定的话，逐章确认会在卷 1 里找卷 3 的章，
@@ -4759,6 +4762,18 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             on_editor = False      # 异常也可能发生在导航之后，不能再当停在编辑器
             logger.warning(
                 f"  预取章节列表签名失败（逐章确认将依赖页面自发请求）: {e}")
+
+    def _lookup_vol_id(tvol: str | None) -> str | None:
+        if not tvol or not known_vols:
+            return tail_vol
+        try:
+            from fanqie_ext import volume_names_match
+            for _v in known_vols:
+                if volume_names_match(_v.get("volume_name") or "", tvol):
+                    return _v.get("volume_id")
+        except Exception:
+            pass
+        return tail_vol
     total = len(parsed)
     if err_tag_fn is None:
         err_tag_fn = str
@@ -4777,9 +4792,11 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             break
 
         chapter_num, title, content = parsed[i]
+        tvol = target_volumes[i] if (target_volumes and i < len(target_volumes)) else None
         num_str = f"第{chapter_num}章 " if chapter_num else ""
+        vol_info = f" [卷:{tvol}]" if tvol else ""
         sched_info = f" -> {schedule[i][0]} {schedule[i][1]}" if schedule else ""
-        logger.info(f"[{i+1}/{total}] {num_str}{title}{sched_info}")
+        logger.info(f"[{i+1}/{total}] {num_str}{title}{vol_info}{sched_info}")
 
         ok = False
         daily_limit = False
@@ -4789,13 +4806,14 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                 ok, this_draft_id, err = await draft_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     max_retries=max_retries, skip_first_goto=(i == 0 and on_editor),
-                    err_tag=err_tag_fn(i))
+                    err_tag=err_tag_fn(i), target_volume=tvol)
             else:
                 ok, err = await publish_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     schedule=schedule[i] if schedule else None,
                     use_ai=use_ai, max_retries=max_retries,
-                    skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i))
+                    skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i),
+                    target_volume=tvol)
             if not ok:
                 # 重试与失败截图都在原语里做过了，这里只记账
                 fail_list.append((f"{num_str}{title}", err))
@@ -4844,8 +4862,30 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                     cnum_int = int(chapter_num)
                 except (TypeError, ValueError):
                     cnum_int = None
+            confirm_vol_id = _lookup_vol_id(tvol)
+            if cnum_int is not None and tvol:
+                # 若本章切到了此前缓存里没有的新分卷，刷新一次分卷列表以拿新 volume_id
+                try:
+                    from fanqie_ext import volume_names_match
+                    matched_known = any(
+                        volume_names_match(_v.get("volume_name") or "", tvol)
+                        for _v in known_vols
+                    )
+                except Exception:
+                    matched_known = True
+                if not matched_known:
+                    try:
+                        _, _seed2, _vols2 = await fetch_chapter_items(page, book_id)
+                        known_vols = list(_vols2 or [])
+                        if _vols2:
+                            tail_vol = _vols2[-1].get("volume_id")
+                        if _seed2:
+                            sig_urls.append(_seed2)
+                        confirm_vol_id = _lookup_vol_id(tvol)
+                    except Exception as _ve:
+                        logger.warning(f"  刷新新分卷列表失败: {_ve}")
             if cnum_int is not None and not await confirm_chapter_on_platform(
-                    page, sig_urls, cnum_int, volume_id=tail_vol):
+                    page, sig_urls, cnum_int, volume_id=confirm_vol_id):
                 logger.error(
                     f"  ✗ 提交说成功，但平台上查不到 第{cnum_int}章 —— 中止整批"
                     f"（继续发下去会把缺口永久卡在中段）")
@@ -5450,13 +5490,18 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
 
         max_retries = cfg.get("max_retries", 2)
         is_draft = not publish and not schedule
+        target_volumes = None
+        if not getattr(args, "no_auto_volume", False) and cfg.get("auto_volume", True):
+            from fanqie_ext import build_target_volumes_for_files
+            target_volumes = build_target_volumes_for_files(files, directory)
         # 批次循环与收尾对账都在共用执行器里（CLI/GUI 同一份实现）；
         # 这里只保留 CLI 特有的 err_tag（失败截图按文件名命名）。
         success, failed, fail_list = await run_creation_batch(
             page, parsed, new_chapter_url, book_id=book_id,
             schedule=schedule, is_draft=is_draft, use_ai=use_ai,
             max_retries=max_retries, delay=delay,
-            err_tag_fn=lambda i: f"{i}_{files[i].stem}")
+            err_tag_fn=lambda i: f"{i}_{files[i].stem}",
+            target_volumes=target_volumes)
 
         await save_auth(context)
         await close_browser_safely(browser)
@@ -5474,7 +5519,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
 # ---------------------------------------------------------------------------
 async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content,
                               *, schedule=None, use_ai=False, max_retries=2,
-                              skip_first_goto=False, err_tag=None):
+                              skip_first_goto=False, err_tag=None, target_volume=None):
     """新建并发布单章（schedule=(日期,时间) 走定时发布，否则立即发布）。
 
     与 edit_one_chapter 对称的原语: 一个负责"改已有章"，一个负责"发新章"，
@@ -5494,6 +5539,9 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
             if not (skip_first_goto and attempt == 1):
                 await page.goto(new_chapter_url)
                 await wait_for_editor_ready(page)
+            if target_volume:
+                from fanqie_ext import ensure_editor_volume
+                await ensure_editor_volume(page, target_volume)
             await fill_chapter(page, chapter_num, title, content)
             if schedule:
                 date_str, time_str = schedule
@@ -5513,7 +5561,8 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
 
 
 async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
-                            *, max_retries=2, skip_first_goto=False, err_tag=None):
+                            *, max_retries=2, skip_first_goto=False, err_tag=None,
+                            target_volume=None):
     """存草稿单章。返回 (是否成功, 草稿ID或None, 最后错误)。
 
     **同一章要连存两次**: 番茄会把连续两次"新建章存草稿"并到同一个草稿槽
@@ -5530,6 +5579,9 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
             if not (skip_first_goto and attempt == 1):
                 await page.goto(new_chapter_url)
                 await wait_for_editor_ready(page)
+            if target_volume:
+                from fanqie_ext import ensure_editor_volume
+                await ensure_editor_volume(page, target_volume)
             await fill_chapter(page, chapter_num, title, content)
             await save_draft(page)
             # 第二次: 占满本章自己的槽（见上）
@@ -6540,6 +6592,10 @@ def main():
         help="自动给重复标题追加章节号后缀 (如 '选择' -> '选择（39）')",
     )
     up.add_argument(
+        "--no-auto-volume", action="store_true",
+        help="关闭按子文件夹自动新建/切换分卷（默认开启）",
+    )
+    up.add_argument(
         "--use-ai", action="store_true",
         help="发布时选择使用AI (默认不使用)",
     )
@@ -6607,6 +6663,24 @@ def main():
     rs.add_argument("--all-volumes", action="store_true",
                     help="合并所有卷一起排（不加则只排当前卷）")
 
+    # create-volumes: 批量自动新建分卷
+    cv = sub.add_parser("create-volumes", help="根据本地分卷子目录或卷名列表自动新建缺失分卷")
+    cv.add_argument("--book-id", required=True, help="目标作品 ID")
+    cv.add_argument("--dir", dest="content_dir", help="本地章节根目录（自动扫描子文件夹提取卷名）")
+    cv.add_argument("--names", help="手动指定分卷名，多个用逗号分隔（如 争命,魔心,烛照）")
+    cv.add_argument("--run", action="store_true", help="真正执行新建（不加则仅预览）")
+    cv.add_argument("--headless", action="store_true", help=_H_HEADLESS)
+
+    # delete-chapters: 按章节号范围倒序批量删除章节
+    dc = sub.add_parser("delete-chapters", help="按章节号范围倒序批量删除平台章节（默认仅预览）")
+    dc.add_argument("--book-id", required=True, help="目标作品 ID")
+    dc.add_argument("--chapters", required=True, metavar="SPEC",
+                    help="要删除的章节号范围，如 96-188 或 180,185-188")
+    dc.add_argument("--volume", help="仅删除指定分卷内的匹配章节（可选，如 第一卷：争命 或 争命）")
+    dc.add_argument("--delay", type=float, default=1.2, help="每删一章后的等待秒数（默认 1.2）")
+    dc.add_argument("--run", action="store_true", help="真正执行删除（不可恢复；不加则仅预览）")
+    dc.add_argument("--headless", action="store_true", help=_H_HEADLESS)
+
     args = parser.parse_args()
     setup_logging(LOG_FILE)
 
@@ -6635,8 +6709,62 @@ def main():
         _run_tool_cmd("clean_drafts", args)
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
+    elif args.command == "create-volumes":
+        asyncio.run(cmd_create_volumes_cli(args))
+    elif args.command == "delete-chapters":
+        asyncio.run(cmd_delete_chapters_cli(args))
     else:
         parser.print_help()
+
+
+async def cmd_create_volumes_cli(args):
+    """CLI 子命令: 批量新建分卷。"""
+    from fanqie_ext import infer_volume_names_from_dir, run_create_volumes_session
+
+    vol_names: list[str] = []
+    if args.names:
+        vol_names.extend([s.strip() for s in re.split(r"[,，;\n]+", args.names) if s.strip()])
+    if args.content_dir:
+        vol_names.extend(infer_volume_names_from_dir(Path(args.content_dir)))
+    if not vol_names:
+        logger.error("请通过 --dir 或 --names 提供至少一个分卷名")
+        return
+
+    cfg = load_config()
+    headless = args.headless or cfg.get("headless", False)
+    res = await run_create_volumes_session(
+        args.book_id, vol_names, dry_run=(not args.run), headless=headless)
+    logger.info(f"平台已有分卷 ({len(res['existing'])}): {res['existing']}")
+    logger.info(f"待新建分卷 ({len(res['to_create'])}): {res['to_create']}")
+    if not args.run:
+        logger.info("当前为预览模式，未做修改。加 --run 参数可真正执行新建。")
+    else:
+        logger.info(f"✓ 新建完成 ({len(res['created'])}): {res['created']}")
+        logger.info(f"当前平台分卷: {res['after']}")
+
+
+async def cmd_delete_chapters_cli(args):
+    """CLI 子命令: 按章节号范围倒序批量删除平台章节。"""
+    from fanqie_ext import run_delete_chapters_session
+
+    cfg = load_config()
+    headless = args.headless or cfg.get("headless", False)
+    res = await run_delete_chapters_session(
+        args.book_id, args.chapters,
+        volume_name=args.volume, dry_run=(not args.run),
+        delay=args.delay, headless=headless)
+    matched = res["matched"]
+    logger.info(f"匹配到 {len(matched)} 章（按倒序处理）:")
+    for ch in matched[:15]:
+        logger.info(f"  - {ch['title']}（卷: {ch['volume_name'] or '默认'}）")
+    if len(matched) > 15:
+        logger.info(f"  … 共 {len(matched)} 章（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
+    if not args.run:
+        logger.info("当前为预览模式，未删除任何章节。加 --run 参数可真正执行删除（不可恢复）。")
+    else:
+        logger.info(f"✓ 删除完成: 成功 {len(res['deleted'])} 章，失败 {len(res['failed'])} 章")
+        for ch, err in res["failed"]:
+            logger.error(f"  ✗ {ch['title']}: {err}")
 
 
 if __name__ == "__main__":

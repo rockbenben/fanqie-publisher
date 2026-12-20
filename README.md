@@ -236,6 +236,13 @@ python fanqie_upload.py remap --include-published --range 480-694 --buffer-file 
 
 底部的「清空草稿箱…」删之前会强制做一次**安全检查**：每条草稿的章号必须在本地目录里有对应文件，有任何一条对不上就拒绝执行（有正文却没有章号的草稿同样拦下）——那说明这份内容只存在于草稿里，删了就没了。
 
+### 自动建卷/切卷与批量删章
+
+- **按子文件夹自动建卷/切卷**：勾选操作模式区的「自动建卷/切卷」（默认开启，CLI 可用 `--no-auto-volume` 关闭）后，上传子文件夹（如 `01_卷一_争命`、`02_卷二_魔心`）里的章节时，工具会自动核对编辑器顶部的当前分卷；不匹配则自动切换，平台尚未创建该卷时会自动在编辑器弹窗里按需新建并切过去（契合番茄同一时间仅允许 1 个空白分卷的限制）。
+- **新建分卷…** / **批量删章…**：位于「作品与章节」卡片选项行右侧。
+  - 「新建分卷…」会读取本地子文件夹提取纯分卷名，跳过已存在的卷并补建缺失分卷；
+  - 「批量删章…」支持按章节号范围（如 `96-188`）和可选分卷先预览真实平台清单，二次确认后按章号**从大到小倒序删除**（连续失败 3 次自动熔断，支持随时停止；删除不可恢复）。
+
 ## 已知限制
 
 - **漏发的章补不回原位**（网页端）。位置只有手机 App 能在发布 3 天内申请移动，超期就再也动不了——这也是工具宁可中止整批也不跳章继续的原因。超期不等于没救：`remap --include-published` 能改写内容把整段修回来，代价是线上内容要重写并重新过审。**闭环默认自动用真实正文解开**（本地末尾后的未发布章，一个闭环一份；加 `--no-buffer` 改为整环跳过）；也可通过 `--buffer-file` 指定真实文本文件（不剧透）。已发布章的修改要等审核生效，审不完本次会暂停，等审完重跑继续。
@@ -339,6 +346,14 @@ python fanqie_upload.py remap --run           # 真的改写
 python fanqie_upload.py remap --include-published --range 480-694
 python fanqie_upload.py clean-drafts          # 草稿箱预览 + 安全检查
 python fanqie_upload.py clean-drafts --run    # 真的删
+
+# 自动新建分卷（默认仅预览，加 --run 才真正新建）
+python fanqie_upload.py create-volumes --book-id <ID> --dir ./chapters
+python fanqie_upload.py create-volumes --book-id <ID> --names 争命,魔心 --run
+
+# 按章节号范围倒序批量删章（默认仅预览，加 --run 才真正删除，不可恢复）
+python fanqie_upload.py delete-chapters --book-id <ID> --chapters 96-188 --volume 第一卷
+python fanqie_upload.py delete-chapters --book-id <ID> --chapters 96-188 --volume 第一卷 --run
 ```
 
 `remap` / `clean-drafts` **默认只预览**，加 `--run` 才真写。`remap` 另有 `--include-published`（**连已发布的章一起改**，用于修已公开段的顺序错位；不改它就只动未公开章）、`--only N`（灰度改一个）、`--range A-B`、`--limit N`、`--safety-minutes N`（跳过 N 分钟内就要发布的章，默认 60）。闭环**默认自动用真实正文解开**（本地末尾后的未发布章，一个闭环一份）；`--no-buffer` 改成不解、整环跳过并报出来，`--buffer-chapter N|auto` 指定用哪一章，`--buffer-file PATH` 用自己写的真实文本文件（不剧透）。`clean-drafts` 的 `--force` 可跳过安全检查强删，**草稿删掉没有回收站**，只在确认那些本地找不到源文件的草稿确实不要了再用。
@@ -366,6 +381,7 @@ python fanqie_upload.py clean-drafts --run    # 真的删
 | `auto_continue` | 定时发布是否自动接续平台队列 | `false` |
 | `days_ahead` | 自动接续只补到「今天 + N 天」；`null` = 全排上 | `null` |
 | `auto_unique` | 是否自动处理重名章节 | `true` |
+| `auto_volume` | 是否按子文件夹自动新建/切换分卷 | `true` |
 | `use_ai` | 是否申报「使用 AI 创作」 | `false` |
 
 GUI 还会往这里写几个纯界面状态（`timer_time`、`resched_filter_*`）用于恢复上次的选择，不需要手工编辑。

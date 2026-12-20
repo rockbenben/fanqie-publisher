@@ -1,0 +1,133 @@
+# -*- coding: utf-8 -*-
+"""回归测试：自动分卷识别/匹配、按子文件夹建卷切卷，以及批量删章 CLI/GUI 契约。
+
+零外部依赖（不需要浏览器或番茄账号），兼容 Python 3.10+。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import fanqie_ext as fe  # noqa: E402
+import fanqie_upload as fu  # noqa: E402
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    if not cond:
+        raise AssertionError(f"FAIL [{name}] {detail}")
+    print(f"  [PASS] {name}")
+
+
+def test_extract_pure_volume_name() -> None:
+    print("== 纯分卷名提取 ==")
+    cases = [
+        ("01_卷一_争命", "争命"),
+        ("02_卷二_魔心", "魔心"),
+        ("10_完结番外", "完结番外"),
+        ("第一卷：争命", "争命"),
+        ("第二卷: 魔心", "魔心"),
+        ("卷三 · 烛照（第 212–260 章）", "烛照"),
+        ("03-第三卷-风起云涌", "风起云涌"),
+        ("一二三四五六七八九十一二三四五六七八九十", "一二三四五六七八九十一二三四五六"),
+    ]
+    for raw, expected in cases:
+        got = fe.extract_pure_volume_name(raw)
+        check(f"{raw!r} -> {expected!r}", got == expected, f"got={got!r}")
+
+
+def test_volume_names_match() -> None:
+    print("== 分卷名宽松匹配 ==")
+    positives = [
+        ("第一卷：争命", "第一卷：争命"),
+        ("第一卷：争命", "第一卷: 争命"),
+        ("第一卷：争命", "第一卷"),
+        ("第一卷：争命", "争命"),
+        ("第一卷：争命", "01_卷一_争命"),
+        ("第二卷：魔心", "魔心"),
+    ]
+    for existing, target in positives:
+        check(
+            f"匹配 {existing!r} <-> {target!r}",
+            fe.volume_names_match(existing, target),
+        )
+
+    negatives = [
+        ("第一卷：争命", "第二卷"),
+        ("第一卷：争命", "魔心"),
+        ("第一卷：争命", ""),
+        ("", "争命"),
+    ]
+    for existing, target in negatives:
+        check(
+            f"不误匹配 {existing!r} <-> {target!r}",
+            not fe.volume_names_match(existing, target),
+        )
+
+
+def test_dir_inference_and_file_mapping() -> None:
+    print("== 目录扫描与每章目标分卷推断 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        v1 = root / "01_卷一_争命"
+        v2 = root / "02_卷二_魔心"
+        v10 = root / "10_完结番外"
+        for d in (v1, v2, v10):
+            d.mkdir()
+        (v1 / "0001_开篇.txt").write_text("# 第1章 开篇\n\n正文", encoding="utf-8")
+        (v2 / "0096_转折.txt").write_text("# 第96章 转折\n\n正文", encoding="utf-8")
+        (v10 / "1021_番外01.txt").write_text("# 1021 番外01\n\n正文", encoding="utf-8")
+
+        vols = fe.infer_volume_names_from_dir(root)
+        check("按自然排序提取子目录纯卷名", vols == ["争命", "魔心", "完结番外"], str(vols))
+
+        files = fu.get_md_files(root)
+        targets = fe.build_target_volumes_for_files(files, root)
+        check("总目录每章目标分卷对齐", targets == ["争命", "魔心", "完结番外"], str(targets))
+
+        # 仅选中单个卷目录时也能识别
+        v2_files = fu.get_md_files(v2)
+        v2_targets = fe.build_target_volumes_for_files(v2_files, v2)
+        check("单卷目录自动识别分卷名", v2_targets == ["魔心"], str(v2_targets))
+
+        # 平铺普通目录不强行切卷
+        flat = root / "chapters"
+        flat.mkdir()
+        (flat / "001_测试.txt").write_text("# 第1章 测试\n\n正文", encoding="utf-8")
+        flat_files = fu.get_md_files(flat)
+        flat_targets = fe.build_target_volumes_for_files(flat_files, flat)
+        check("普通平铺目录返回 None", flat_targets == [None], str(flat_targets))
+
+
+def test_config_and_cli_smoke() -> None:
+    print("== 默认配置与 CLI 子命令冒烟 ==")
+    check("DEFAULT_CONFIG 包含 auto_volume=True", fu.DEFAULT_CONFIG.get("auto_volume") is True)
+    for subcmd in ("create-volumes", "delete-chapters", "upload"):
+        cp = subprocess.run(
+            [sys.executable, str(ROOT / "fanqie_upload.py"), subcmd, "-h"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        check(f"子命令 {subcmd} -h 退出码 0", cp.returncode == 0, cp.stderr)
+        if subcmd == "upload":
+            check("upload -h 包含 --no-auto-volume", "--no-auto-volume" in cp.stdout)
+
+
+def main() -> None:
+    test_extract_pure_volume_name()
+    test_volume_names_match()
+    test_dir_inference_and_file_mapping()
+    test_config_and_cli_smoke()
+    print("\nALL PASSED")
+
+
+if __name__ == "__main__":
+    main()
