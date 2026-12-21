@@ -4750,7 +4750,8 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                              schedule=None, is_draft=False, use_ai=False,
                              max_retries=2, delay=3,
                              cancel_check=None, progress_cb=None,
-                             err_tag_fn=None, target_volumes=None, directory_chapters=None):
+                             err_tag_fn=None, target_volumes=None, directory_chapters=None,
+                             expected_schedule=None):
     """新建类批次（定时发布 / 立即发布 / 存草稿）的完整执行循环。
 
     这段循环就是当初 748 章漏 151 章的那条路径。它曾在 CLI 和 GUI 各写一份
@@ -4795,7 +4796,7 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
     tail_vol = None        # 新章追加到的那一卷（全书最后一卷）；单卷书为 None
     known_vols: list[dict] = []
     inventory = None
-    if not is_draft and (not sig_urls or directory_chapters is not None):
+    if not is_draft and (not sig_urls or directory_chapters is not None or expected_schedule is not None):
         try:
             inventory, _seed, _vols = await fetch_chapter_items(page, book_id)
             on_editor = False      # fetch_chapter_items 内部 goto 了 chapter-manage
@@ -4813,6 +4814,18 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
         except Exception as e:
             on_editor = False      # 异常也可能发生在导航之后，不能再当停在编辑器
             logger.warning(f"  预取章节列表签名失败: {e}")
+
+    if expected_schedule is not None:
+        from fanqie_ext import schedule_snapshot
+        try:
+            if inventory is None or schedule_snapshot(inventory, known_vols) != expected_schedule:
+                raise RuntimeError("平台章节或分卷清单已变化，或无法重新读取。")
+        except RuntimeError as exc:
+            detach_sig()
+            reason = f"{exc}已停止本轮续发，请刷新核对后再启动。"
+            logger.error(reason)
+            record_rest_unprocessed(fail_list, parsed, 0, len(parsed), reason=reason)
+            return 0, len(parsed), fail_list
 
     if not is_draft and directory_chapters is not None:
         warning = (book_title_warning(inventory, directory_chapters) if inventory is not None
@@ -6733,12 +6746,12 @@ def main():
     rs.add_argument("--all-volumes", action="store_true",
                     help="合并所有卷一起排（不加则只排当前卷）")
 
-    # create-volumes: 批量自动新建分卷
-    cv = sub.add_parser("create-volumes", help="根据本地分卷子目录或卷名列表自动新建缺失分卷")
+    # create-volumes: 预览所有缺卷，每次只建一个
+    cv = sub.add_parser("create-volumes", help="预览缺失分卷，每次只新建第一个缺卷")
     cv.add_argument("--book-id", required=True, help="目标作品 ID")
     cv.add_argument("--dir", dest="content_dir", help="本地章节根目录（自动扫描子文件夹提取卷名）")
     cv.add_argument("--names", help="手动指定分卷名，多个用逗号分隔（如 争命,魔心,烛照）")
-    cv.add_argument("--run", action="store_true", help="真正执行新建（不加则仅预览）")
+    cv.add_argument("--run", action="store_true", help="仅新建第一个缺卷（不加则仅预览）")
     cv.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
     # delete-chapters: 按章节号范围倒序批量删除章节
@@ -6809,14 +6822,19 @@ def main():
     elif args.command == "reschedule":
         asyncio.run(cmd_reschedule_cli(args))
     elif args.command == "create-volumes":
-        asyncio.run(cmd_create_volumes_cli(args))
+        try:
+            asyncio.run(cmd_create_volumes_cli(args))
+        except (ValueError, RuntimeError) as exc:
+            parser.exit(1, f"{exc}\n")
     elif args.command == "delete-chapters":
         asyncio.run(cmd_delete_chapters_cli(args))
     elif args.command == "local-schedule":
         try:
             asyncio.run(cmd_local_schedule_cli(args))
-        except (ValueError, RuntimeError) as exc:
+        except ValueError as exc:
             parser.error(str(exc))
+        except RuntimeError as exc:
+            parser.exit(1, f"{exc}\n")
     else:
         parser.print_help()
 
@@ -6845,7 +6863,7 @@ async def cmd_local_schedule_cli(args):
 
 
 async def cmd_create_volumes_cli(args):
-    """CLI 子命令: 批量新建分卷。"""
+    """CLI 子命令: 按输入顺序补第一个缺卷。"""
     from fanqie_ext import infer_volume_names_from_dir, run_create_volumes_session
 
     vol_names: list[str] = []
@@ -6854,20 +6872,29 @@ async def cmd_create_volumes_cli(args):
     if args.content_dir:
         vol_names.extend(infer_volume_names_from_dir(Path(args.content_dir)))
     if not vol_names:
-        logger.error("请通过 --dir 或 --names 提供至少一个分卷名")
-        return
+        raise ValueError("请通过 --dir 或 --names 提供至少一个分卷名")
 
     cfg = load_config()
     headless = args.headless or cfg.get("headless", False)
     res = await run_create_volumes_session(
         args.book_id, vol_names, dry_run=(not args.run), headless=headless)
-    logger.info(f"平台已有分卷 ({len(res['existing'])}): {res['existing']}")
-    logger.info(f"待新建分卷 ({len(res['to_create'])}): {res['to_create']}")
-    if not args.run:
-        logger.info("当前为预览模式，未做修改。加 --run 参数可真正执行新建。")
-    else:
-        logger.info(f"✓ 新建完成 ({len(res['created'])}): {res['created']}")
-        logger.info(f"当前平台分卷: {res['after']}")
+    for line in volume_result_lines(res):
+        logger.info(line)
+    if not args.run and res["to_create"]:
+        logger.info("当前为预览模式。加 --run 仅新建第一个缺卷。")
+
+
+def volume_result_lines(res):
+    lines = ["平台现有分卷：" + ("、".join(res["after"]) or "无")]
+    if res["created"]:
+        lines.append("已核实新建分卷：" + "、".join(res["created"]))
+    missing = res["to_create"][len(res["created"]):]
+    if missing:
+        lines.append("待新建分卷：" + "、".join(missing))
+        lines.append(f"每次只补一个缺卷，下一卷为「{missing[0]}」。")
+    elif not res["created"]:
+        lines.append("输入的分卷均已存在。")
+    return lines
 
 
 async def cmd_delete_chapters_cli(args):

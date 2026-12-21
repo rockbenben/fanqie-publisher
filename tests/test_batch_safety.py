@@ -22,6 +22,86 @@ def snapshot(count, declared):
 
 
 class SafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schedule_rechecks_before_first_write(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("playwright.async_api.async_playwright"), \
+                patch.object(core, "create_context", return_value=(AsyncMock(), AsyncMock())), \
+                patch.object(core, "close_browser_safely"), patch.object(core, "save_auth"), \
+                patch.object(core, "wait_for_editor_ready"), patch.object(core, "fetch_chapter_items") as fetch, \
+                patch.object(core, "watch_chapter_list_url", return_value=([], MagicMock())), \
+                patch.object(core, "publish_one_chapter", return_value=(False, "probe")) as write:
+            (Path(tmp) / "2_续章.md").write_text("正文", encoding="utf8")
+            changed = snapshot(1, 1)
+            changed[0][0]["item_id"] = "other"
+            for after in (snapshot(2, 2), snapshot(1, 2), changed, RuntimeError("断网")):
+                with self.subTest(after=after):
+                    fetch.side_effect = [snapshot(1, 1), after]
+                    result = await ext.run_local_schedule_once(Path(tmp), "book", 1)
+                    self.assertEqual(result["failed"], 1)
+                    write.assert_not_awaited()
+            fetch.side_effect = [snapshot(1, 1), snapshot(1, 1)]
+            await ext.run_local_schedule_once(Path(tmp), "book", 1)
+            write.assert_awaited_once()
+
+    def test_pending_blocks_immediate_release(self):
+        rows = [chapter(1), dict(chapter(2), display_status=core.DISPLAY_PENDING, timer_time=2100000000)]
+        self.assertTrue(ext.check_platform_continuity(rows)[1])
+
+    async def test_delete_stops_on_first_rejection(self):
+        with patch.object(core, "goto_with_login_retry", return_value=True), \
+                patch.object(core, "fetch_chapter_items", return_value=snapshot(3, 3)), \
+                patch.object(ext, "_find_and_delete_row_in_current_volume",
+                             return_value=("failed", "拒绝")) as delete:
+            result = await ext.delete_chapters_on_manage_page(AsyncMock(), "book", "1-3", delay=0)
+            delete.assert_awaited_once()
+            self.assertEqual(result["unprocessed"], 2)
+            self.assertIn("第3章", result["stop_reason"])
+
+    async def test_failed_schedule_cli(self):
+        failed = dict(selected=[(2, "续章")], platform_max=1, success=0, failed=1,
+                      fail_list=[("续章", "拒绝")], remaining=0)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ext, "run_local_schedule_once", return_value=failed):
+            for once in (True, False):
+                with patch.object(ext, "compute_next_daily_run", return_value=ext.datetime.now()):
+                    with self.assertRaises(RuntimeError):
+                        await ext.run_local_schedule_loop(Path(tmp), "book", "08:00", 1, once=once)
+
+    def test_directory_volume_conflict(self):
+        target = ext.build_target_volumes_for_files([Path("02_卷二_起点/2.md")], Path("."))[0]
+        self.assertFalse(ext.volume_names_match("第一卷：起点", target))
+        self.assertTrue(ext.volume_names_match("第二卷：起点", target))
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            ext.plan_volume_creation(["第一卷：起点"], [target])
+        self.assertEqual(ext.plan_volume_creation(["第一卷：开篇"], [target]), [target])
+        self.assertEqual(ext.resolve_unique_volume([dict(volume_id="v", volume_name="第二卷：起点")],
+                                                   target)["volume_id"], "v")
+
+    async def test_one_volume_verified_after_save(self):
+        page = MagicMock()
+        page.wait_for_selector = page.wait_for_timeout = AsyncMock()
+        modal = page.locator.return_value.first
+        modal.wait_for = modal.click = AsyncMock()
+        spans = modal.locator.return_value
+        spans.count = AsyncMock(return_value=1)
+        spans.nth.return_value.inner_text = AsyncMock(return_value="第一卷：开篇")
+        spans.first.is_disabled = AsyncMock(return_value=False)
+        spans.first.click = AsyncMock()
+        with patch.object(core, "goto_with_login_retry", return_value=True), \
+                patch.object(ext, "_add_volume_in_modal") as add, \
+                patch.object(core, "fetch_chapter_items", return_value=snapshot(1, 1)) as read:
+            names = ["归途", "尾声"]
+            preview = await ext.create_volumes_on_manage_page(page, "book", names, dry_run=True)
+            self.assertEqual(preview["to_create"], names)
+            add.assert_not_awaited()
+            with self.assertRaisesRegex(RuntimeError, "未确认"):
+                await ext.create_volumes_on_manage_page(page, "book", names)
+            add.assert_awaited_once()
+            self.assertEqual(add.await_args.args[-1], "归途")
+            read.return_value = ([], "", [dict(volume_id="1", volume_name="第一卷：开篇"),
+                                         dict(volume_id="2", volume_name="第二卷：归途")])
+            saved = await ext.create_volumes_on_manage_page(page, "book", names)
+            self.assertEqual(saved["created"], ["归途"])
+            self.assertEqual(saved["after"], ["第一卷：开篇", "第二卷：归途"])
+
     async def test_schedule_requires_complete_inventory(self):
         with tempfile.TemporaryDirectory() as tmp, patch("playwright.async_api.async_playwright"), \
                 patch.object(core, "create_context", return_value=(AsyncMock(), AsyncMock())), \
@@ -119,7 +199,7 @@ class SafetyTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(gui, "close_browser_safely"), \
                 patch.object(gui, "run_creation_batch", return_value=(1, 0, [])) as write:
             await app.worker.submit.call_args.args[0]
-            self.assertEqual(write.await_args.kwargs["target_volumes"], ["归途"])
+            self.assertEqual(write.await_args.kwargs["target_volumes"], ["第1卷：归途"])
 
 
 if __name__ == "__main__":

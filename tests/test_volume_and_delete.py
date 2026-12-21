@@ -446,10 +446,10 @@ def test_dir_inference_and_misc() -> None:
         (v10 / "1021_番外01.txt").write_text("# 1021 番外01\n\n正文", encoding="utf-8")
 
         vols = fe.infer_volume_names_from_dir(root)
-        check("按自然排序提取子目录纯卷名", vols == ["争命", "魔心", "完结番外"], str(vols))
+        check("按自然排序提取子目录卷号和卷名", vols == ["第1卷：争命", "第2卷：魔心", "完结番外"], str(vols))
         files = fu.get_md_files(root)
         targets = fe.build_target_volumes_for_files(files, root)
-        check("总目录每章目标分卷对齐", targets == ["争命", "魔心", "完结番外"], str(targets))
+        check("总目录每章目标分卷对齐", targets == ["第1卷：争命", "第2卷：魔心", "完结番外"], str(targets))
 
         flat = root / "chapters"
         flat.mkdir()

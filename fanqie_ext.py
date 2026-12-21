@@ -154,7 +154,8 @@ def volume_names_match(existing_full_name: str, target_name: str) -> bool:
         ex_ord = extract_prefix_volume_ordinal(existing_full_name)
         return ex_ord is not None and ex_ord == target_ord
     # 明确给出了卷号和卷名，就不能再退化成只比纯卷名。
-    if extract_prefix_volume_ordinal(target_name) is not None:
+    ordinal = extract_prefix_volume_ordinal(target_name)
+    if ordinal is not None and extract_prefix_volume_ordinal(existing_full_name) != ordinal:
         return False
     ka = normalize_volume_key(existing_full_name)
     kb = normalize_volume_key(target_name)
@@ -220,6 +221,9 @@ def resolve_unique_volume(vols: list[dict], volume_spec: str) -> dict:
         raise ValueError(f"未找到第 {spec_ord} 卷（平台现有分卷：{avail}）")
 
     if extract_prefix_volume_ordinal(spec) is not None:
+        matches = [v for v in vols if volume_names_match(v.get("volume_name") or "", spec)]
+        if matches:
+            return _finish(matches, "卷号与卷名")
         raise ValueError(f"未找到完整分卷名「{spec}」，请核对卷号和卷名")
 
     # 4. 纯卷名精确匹配
@@ -235,8 +239,40 @@ def resolve_unique_volume(vols: list[dict], volume_spec: str) -> dict:
     raise ValueError(f"未找到唯一匹配的分卷「{spec}」（平台现有分卷：{avail}）")
 
 
+def volume_target(raw: str) -> str:
+    """排序编号可以去掉，明确写出的卷号必须保留到提交和对账。"""
+    name = _LEADING_NUM_RE.sub("", raw.strip()).strip()
+    ordinal = extract_prefix_volume_ordinal(name)
+    pure = extract_pure_volume_name(raw)
+    if ordinal is None:
+        return pure
+    return f"第{ordinal}卷" + (f"：{pure}" if pure and not extract_volume_ordinal(name) else "")
+
+
+def plan_volume_creation(existing: list[str], targets: list[str]) -> list[str]:
+    """编辑器和手动建卷都要拒绝同名异卷、同卷异名和无法确认的卷号。"""
+    missing = []
+    for target in targets:
+        names = existing + missing
+        hits = [n for n in names if volume_names_match(n, target)]
+        if len(hits) > 1:
+            raise ValueError(f"分卷「{target}」存在歧义，请核对卷号和卷名。")
+        if hits:
+            continue
+        ordinal = extract_prefix_volume_ordinal(target)
+        if extract_volume_ordinal(target) is not None:
+            raise ValueError(f"找不到指定分卷「{target}」，新建时请提供卷名。")
+        if ordinal is not None:
+            numbers = [extract_prefix_volume_ordinal(n) for n in names]
+            if (ordinal in numbers or any(normalize_volume_key(n) == normalize_volume_key(target) for n in names)
+                    or None in numbers or ordinal != max(numbers, default=0) + 1):
+                raise ValueError(f"「{target}」与已有分卷或下一卷的卷号冲突，请核对目录和平台分卷。")
+        missing.append(target)
+    return missing
+
+
 def infer_volume_names_from_dir(directory: Path) -> list[str]:
-    """扫描章节根目录下的直接子文件夹，按自然排序提取去重后的纯分卷名列表。"""
+    """扫描章节根目录下的直接子文件夹，按自然排序提取保留卷号的分卷列表。"""
     from fanqie_upload import natural_sort_key
 
     directory = Path(directory)
@@ -248,8 +284,8 @@ def infer_volume_names_from_dir(directory: Path) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for sub in subdirs:
-        pure = extract_pure_volume_name(sub.name)
-        key = normalize_volume_key(pure)
+        pure = volume_target(sub.name)
+        key = normalize_full_volume_name(pure)
         if pure and key not in seen:
             seen.add(key)
             result.append(pure)
@@ -297,15 +333,7 @@ async def run_fetch_volumes_session(book_id: str, *, headless: bool = False) -> 
 
 
 def build_target_volumes_for_files(files: list[Path], base_dir: Path | None = None) -> list[str | None]:
-    """为每个本地章节文件推断其所属目标分卷纯名。
-
-    规则：
-    - 若文件位于 base_dir 的子文件夹中（例如 chapters/02_卷二_魔心/0096_整编诏书.txt），
-      取该子文件夹名并提取纯卷名（'魔心'）。
-    - 若用户直接选择了单个分卷子目录作为 base_dir（例如目录名形如 '02_卷二_魔心' 或含 '卷'/'番外'），
-      则同样为其中文件提取该分卷纯名。
-    - 否则返回 None（不主动切换分卷）。
-    """
+    """子目录或直接选中的分卷目录决定目标卷。普通平铺目录不主动切卷。"""
     base_resolved = Path(base_dir).resolve() if base_dir else None
     targets: list[str | None] = []
 
@@ -317,17 +345,17 @@ def build_target_volumes_for_files(files: list[Path], base_dir: Path | None = No
             try:
                 rel = fp_path.resolve().relative_to(base_resolved)
                 if len(rel.parts) >= 2:
-                    vol_name = extract_pure_volume_name(rel.parts[0]) or None
+                    vol_name = volume_target(rel.parts[0]) or None
                 else:
                     bname = base_resolved.name
                     if re.search(r"(^\d+[_.\-\s]|卷|番外)", bname):
-                        vol_name = extract_pure_volume_name(bname) or None
+                        vol_name = volume_target(bname) or None
             except ValueError:
                 pass
         else:
             pname = parent.name
             if re.search(r"(^\d+[_.\-\s]|卷|番外)", pname):
-                vol_name = extract_pure_volume_name(pname) or None
+                vol_name = volume_target(pname) or None
         targets.append(vol_name)
     return targets
 
@@ -430,12 +458,16 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
 
     created = False
 
+    names = []
+
     async def _find_matching_items() -> list[tuple[int, str]]:
         items = modal.locator(".editor-volume-list-item-normal")
         cnt = await items.count()
+        names.clear()
         hits: list[tuple[int, str]] = []
         for idx in range(cnt):
             txt = (await items.nth(idx).locator("span").first.inner_text()).strip()
+            names.append(txt)
             if volume_names_match(txt, target_vol_name):
                 hits.append((idx, txt))
         return hits
@@ -449,9 +481,11 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
         dup_names = "、".join(t for _, t in hits)
         raise RuntimeError(f"编辑器分卷列表中「{pure_target}」存在歧义（同时匹配：{dup_names}），已中止以防发错卷")
 
-    if not hits and extract_prefix_volume_ordinal(target_vol_name) is not None:
-        raise RuntimeError(f"找不到指定分卷「{target_vol_name}」，请核对分卷后重试")
     if not hits:
+        try:
+            plan_volume_creation(names, [target_vol_name])
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         logger.info(f"  编辑器中未找到分卷「{pure_target}」，自动新建分卷…")
         await _add_volume_in_modal(
             page,
@@ -493,18 +527,10 @@ async def create_volumes_on_manage_page(
     *,
     dry_run: bool = False,
 ) -> dict:
-    """在章节管理页的「编辑分卷」弹窗中批量补齐缺失的分卷。"""
-    from fanqie_upload import CHAPTER_MANAGE_URL_TPL, goto_with_login_retry
+    """平台仅允许一个空卷。预览显示所有缺卷，执行只补第一个并重新拉取平台列表。"""
+    from fanqie_upload import CHAPTER_MANAGE_URL_TPL, fetch_chapter_items, goto_with_login_retry
 
-    clean_targets: list[str] = []
-    seen: set[str] = set()
-    for raw in volume_names:
-        pure = extract_pure_volume_name(raw)
-        key = normalize_volume_key(pure)
-        if pure and key not in seen:
-            seen.add(key)
-            clean_targets.append(pure)
-
+    clean_targets = [name for name in map(volume_target, volume_names) if name]
     url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
     if not await goto_with_login_retry(page, url):
         raise RuntimeError("未登录或登录态已失效，请先重新登录")
@@ -522,10 +548,7 @@ async def create_volumes_on_manage_page(
         return [(await spans.nth(i).inner_text()).strip() for i in range(cnt)]
 
     existing = await _read_modal_volumes()
-    to_create = [
-        name for name in clean_targets
-        if not any(volume_names_match(ex, name) for ex in existing)
-    ]
+    to_create = plan_volume_creation(existing, clean_targets)
 
     if dry_run or not to_create:
         try:
@@ -540,18 +563,10 @@ async def create_volumes_on_manage_page(
             "after": existing,
         }
 
-    created: list[str] = []
-    for name in to_create:
-        logger.info(f"  新建分卷: {name}")
-        await _add_volume_in_modal(
-            page,
-            ".chapter-volume.byte-modal",
-            ".chapter-volume-footer-add-volume",
-            name,
-        )
-        created.append(name)
-
-    after = await _read_modal_volumes()
+    name = to_create[0]
+    logger.info(f"  新建分卷: {name}")
+    await _add_volume_in_modal(page, ".chapter-volume.byte-modal",
+                               ".chapter-volume-footer-add-volume", extract_pure_volume_name(name))
     ok_btn = modal.locator(".chapter-volume-footer-buttons button.byte-btn-primary").first
     if await ok_btn.is_disabled():
         try:
@@ -559,17 +574,21 @@ async def create_volumes_on_manage_page(
         except Exception:
             pass
         raise RuntimeError(
-            "「确定」按钮已禁用，无法一次保存多个空白分卷。"
-            "番茄同一时间仅允许 1 个空白分卷，请勾选「自动建卷/切卷」在上传到新卷首章时按需自动新建。"
+            "「确定」按钮已禁用，请检查是否已有空白分卷，先为该卷添加章节。"
         )
     await ok_btn.click()
-    await modal.wait_for(state="hidden", timeout=10000)
-    await page.wait_for_timeout(800)
+    try:
+        await modal.wait_for(state="hidden", timeout=10000)
+        _, _, volumes = await fetch_chapter_items(page, book_id)
+        after = [v.get("volume_name") or "" for v in volumes or []]
+        resolve_unique_volume(volumes or [], name)
+    except Exception as exc:
+        raise RuntimeError(f"未确认分卷「{name}」已保存，请刷新后台核对后再操作。") from exc
 
     return {
         "existing": existing,
         "to_create": to_create,
-        "created": created,
+        "created": [name],
         "after": after,
     }
 
@@ -1020,7 +1039,7 @@ async def delete_chapters_on_manage_page(
     - 传入 confirmed_items / confirmed_volume_id 时，执行前复核平台清单，漂移即抛 DeleteTargetDriftError；
     - 表格定位严格核验 (item_id, 完整标题)，绝不凭章号模糊命中；
     - 单章删除校验平台删除接口业务 code==0，批末重新拉取列表按 item_id 对账；
-    - 权限不足或结果不明时立即停止，连续 3 次明确失败也停止。
+    - 删除失败或结果不明时立即停止，保留前面的章节。
     """
     from fanqie_upload import (
         CHAPTER_MANAGE_URL_TPL,
@@ -1145,14 +1164,12 @@ async def delete_chapters_on_manage_page(
     attempted_unconfirmed: list[dict] = []
     failed: list[tuple[dict, str]] = []
     cancelled = False
-    consec_fail = 0
     current_vol_selected: str | None = None
     total = len(targets)
     has_multi_vols = bool(vols and len(vols) > 1)
 
     stop_reason = None
     in_flight = None
-    failure_limit = 3
     try:
         for idx, ch in enumerate(targets, 1):
             if cancel_check and cancel_check():
@@ -1178,7 +1195,6 @@ async def delete_chapters_on_manage_page(
 
             if state == "ok":
                 attempted_ok.append(ch)
-                consec_fail = 0
                 logger.info(f"  ✓ 接口确认已删除: {title}")
             elif state == "unconfirmed":
                 attempted_unconfirmed.append(ch)
@@ -1188,15 +1204,10 @@ async def delete_chapters_on_manage_page(
                 break
             else:
                 failed.append((ch, msg))
-                consec_fail += 1
-                logger.error(f"  ✗ 删除失败: {title} -> {msg}")
-                if state == "blocked":
-                    stop_reason = msg
-                    break
-                if consec_fail >= failure_limit:
-                    stop_reason = f"连续失败 {failure_limit} 次，自动熔断停止。"
-                    logger.error(stop_reason)
-                    break
+                # 尾章保留而前一章被删会产生无法按原位置补回的缺口。
+                stop_reason = f"「{title}」删除失败，已停止后续删除。{msg}"
+                logger.error(stop_reason)
+                break
 
             if progress_cb:
                 try:
@@ -1372,18 +1383,30 @@ def compute_platform_max_chapter_num(items: list[dict]) -> int:
     return max_num
 
 
+def schedule_snapshot(items, volumes):
+    """比较两次实际清单，不依赖接口返回顺序或只看末章号。"""
+    _require_full_inventory(items, volumes)
+    fields = ("item_id", "volume_id", "index", "pos", "title", "display_status", "timer_time")
+    return (tuple(sorted(tuple(str(row.get(k)) for k in fields) for row in items)),
+            tuple((str(v["volume_id"]), v.get("volume_name")) for v in volumes))
+
+
 def check_platform_continuity(items: list[dict]) -> tuple[int, list[str]]:
     """发布前核查平台当前章节是否存在错位、中段缺号或重复章号。
 
     复用 fanqie_upload.audit_chapter_positions，避免重复实现体检逻辑。
     返回 (platform_max_num, issues)。issues 非空时调用方必须在首章提交前中止。
     """
-    from fanqie_upload import audit_chapter_positions, chapter_title_num, compress_chapter_nums
+    from fanqie_upload import DISPLAY_PENDING, audit_chapter_positions, chapter_title_num, compress_chapter_nums
 
     if not items:
         return 0, []
 
     issues: list[str] = []
+    # 每日循环执行立即发布，即使排期顺序正确也不能抢在待发布章之前公开。
+    pending = next((it for it in items if it.get("display_status") == DISPLAY_PENDING), None)
+    if pending is not None:
+        issues.append(f"「{pending.get('title')}」仍待发布，请等已有排期发布后再启动每日循环。")
     rep = audit_chapter_positions(items)
     if rep.get("pending_bad"):
         issues.append(f"平台未公开段有 {len(rep['pending_bad'])} 章位置与章号错位")
@@ -1569,14 +1592,14 @@ async def run_local_schedule_once(
         page = await context.new_page()
         try:
             items, _seed, _vols = await fetch_chapter_items(page, book_id)
-            _require_full_inventory(items, _vols)
+            expected = schedule_snapshot(items, _vols)
             warning = book_title_warning(items, directory_chapters)
             if warning:
                 raise ValueError(warning)
             max_num, plat_issues = check_platform_continuity(items)
             if plat_issues:
                 raise RuntimeError(
-                    "平台已有章节存在缺口或错位，已中止续发（请先用「检查缺口 / 章节重排…」处理）：\n  · "
+                    "平台当前不适合立即续发，已停止：\n  · "
                     + "\n  · ".join(plat_issues)
                 )
 
@@ -1615,7 +1638,7 @@ async def run_local_schedule_once(
                 cancel_check=cancel_check,
                 progress_cb=progress_cb,
                 err_tag_fn=lambda i: f"{err_tag_prefix}_{i}",
-                target_volumes=target_volumes,
+                target_volumes=target_volumes, expected_schedule=expected,
             )
             await save_auth(context)
             return {
@@ -1672,6 +1695,8 @@ async def run_local_schedule_loop(
             return
         logger.info(f"[本地定时] 单轮完成: 成功 {res['success']} 章，失败 {res['failed']} 章")
         log_fail_list(res["fail_list"])
+        if res["failed"] or res.get("cancelled"):
+            raise RuntimeError("本轮续发失败或取消，请核对后台和失败清单。")
         return
 
     logger.info(
@@ -1706,8 +1731,7 @@ async def run_local_schedule_loop(
         )
         log_fail_list(res["fail_list"])
         if res["failed"] > 0 or res.get("cancelled"):
-            logger.warning("[本地定时] 本轮出现失败或取消，已自动停止循环以防错位。")
-            return
+            raise RuntimeError("本轮续发失败或取消，已停止循环，请核对后台和失败清单。")
         if res["remaining"] <= 0:
             logger.info("[本地定时] 全书已全部发布完毕，自动退出循环。")
             return

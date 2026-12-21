@@ -5343,11 +5343,12 @@ class FanqieGUI:
                 await close_browser_safely(browser)
 
     def _on_tool_create_volumes(self):
-        """弹窗读取本地子文件夹分卷名，支持编辑后一键在番茄后台补齐缺失分卷。"""
+        """弹窗读取本地子文件夹分卷名，支持编辑后只补第一个缺卷。"""
         book_id = self._tool_precheck()
         if not book_id:
             return
         from fanqie_ext import infer_volume_names_from_dir, run_create_volumes_session
+        from fanqie_upload import volume_result_lines
 
         cdir = self.dir_var.get().strip()
         default_vols = infer_volume_names_from_dir(Path(cdir)) if cdir and Path(cdir).is_dir() else []
@@ -5362,7 +5363,7 @@ class FanqieGUI:
         frm.pack(fill="both", expand=True)
         ttk.Label(
             frm,
-            text="每行一个纯分卷名（番茄会自动加「第X卷：」前缀，已存在的卷会自动跳过）："
+            text="每行一个卷名，可带卷号。跳过已有卷，每次只新建第一个缺卷。"
         ).pack(anchor="w", pady=(0, 6))
 
         txt = scrolledtext.ScrolledText(frm, width=42, height=11)
@@ -5390,38 +5391,17 @@ class FanqieGUI:
                     book_id, names, dry_run=dry_run, headless=hl)
 
             def done_cb(res):
-                existing = res.get("existing") or []
-                to_create = res.get("to_create") or []
-                created = res.get("created") or []
-                after = res.get("after") or []
-                lines = [
-                    "自动新建分卷" + ("（预览）" if dry_run else "（已完成）"),
-                    "=" * 60,
-                    f"平台已有分卷 ({len(existing)})：" + ("、".join(existing) or "无"),
-                    f"待新建分卷 ({len(to_create)})：" + ("、".join(to_create) or "无（均已存在）"),
-                ]
-                if not dry_run:
-                    lines.append(f"本次新建 ({len(created)})：" + ("、".join(created) or "无"))
-                    lines.append(f"当前平台分卷 ({len(after)})：" + ("、".join(after) or "无"))
-                self._set_preview("\n".join(lines))
-                if dry_run:
-                    if not to_create:
-                        self._notify("info", "无需新建", "输入的分卷在平台上都已存在。")
-                    else:
-                        self._notify(
-                            "info", "分卷预览完成",
-                            f"将新建 {len(to_create)} 个分卷：\n" + "、".join(to_create))
-                else:
-                    self._notify(
-                        "info", "分卷新建完成",
-                        f"本次新建 {len(created)} 个分卷，平台现有 {len(after)} 个分卷。")
+                lines = volume_result_lines(res)
+                title = "分卷预览完成" if dry_run else "分卷核对完成"
+                self._set_preview("\n".join([title, "=" * 60, *lines]))
+                self._notify("info", title, "\n".join(lines[1:]))
 
             self._set_preview("正在读取/新建分卷…")
             self._run_tool_task(job, done_cb)
 
         ttk.Button(btns, text="仅预览", command=lambda: _run_create(True)).pack(side="left")
         ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
-        ttk.Button(btns, text="立即新建", command=lambda: _run_create(False)).pack(side="right", padx=(0, 6))
+        ttk.Button(btns, text="新建首个缺卷", command=lambda: _run_create(False)).pack(side="right", padx=(0, 6))
 
     def _on_tool_delete_chapters(self):
         """弹窗输入章节号范围（如 96-188），先预览再二次确认后倒序批量删除。"""
