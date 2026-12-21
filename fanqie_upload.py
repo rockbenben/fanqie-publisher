@@ -6820,9 +6820,18 @@ async def cmd_delete_chapters_cli(args):
     if not args.run:
         logger.info("当前为预览模式，未删除任何章节。加 --run 参数可真正执行删除（不可恢复）。")
     else:
-        logger.info(f"✓ 删除完成: 成功 {len(res['deleted'])} 章，失败 {len(res['failed'])} 章")
+        unconf = res.get("unconfirmed") or []
+        rec_err = res.get("reconcile_error")
+        logger.info(
+            f"✓ 删除执行结束: 确认已删除 {len(res['deleted'])} 章，"
+            f"失败 {len(res['failed'])} 章，未确认 {len(unconf)} 章"
+        )
+        if rec_err:
+            logger.error(f"  ⚠ 批末对账失败: {rec_err}")
         for ch, err in res["failed"]:
             logger.error(f"  ✗ {ch['title']}: {err}")
+        for ch in unconf:
+            logger.warning(f"  ? 未确认是否删除: {ch['title']} (item_id={ch.get('item_id')})")
 
 
 if __name__ == "__main__":

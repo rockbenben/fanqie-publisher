@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
-"""番茄作家后台扩展功能模块：自动新建/切换分卷 + 批量删除章节。
+"""番茄作家后台扩展功能模块：自动新建/切换分卷、批量删除章节与未签约本地循环定时发布。
 
 设计原则：
 1. 与 fanqie_upload.py / fanqie_gui.py 共享同一套登录态、日志、章节号解析和浏览器封装。
-2. 所有写操作（新建分卷、批量删章）均支持 dry_run 预览；批量删章默认按章号倒序执行、
-   支持随时取消与连续失败熔断。
-3. DOM 选择器基于番茄作家后台实测结构（byte-modal / arco-modal / auto-editor-chapter-delete）。
+2. 分卷筛选与切换严格基于精确匹配与唯一 volume_id，拒绝子串歧义，遇歧义或缺失即停止。
+3. 每日续发在首章提交前核查平台缺口/错位与本地文件完整性、连续性（严格从末章+1逐章递增）。
+4. 批量删章锁定用户确认过的 (volume_id, item_id) 清单，执行前复核漂移，单章校验接口业务结果，
+   批末按 item_id 重新拉取平台章节列表对账；无法确认时单列为 unconfirmed，绝不误报已删除。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -35,6 +38,75 @@ _VOL_PREFIX_RE = re.compile(
     r"[\s:：·•._\-—]+"
 )
 _FULL_VOL_COLON_RE = re.compile(r"^[^:：]{1,12}[:：]\s*(.+)$")
+
+# 仅匹配「纯卷序号」（不含具体卷名），如 "第一卷"、"卷一"、"第2卷"、"2"
+_PURE_VOL_ORDINAL_RE = re.compile(
+    r"^(?:第\s*([一二三四五六七八九十百千万零〇\d]+)\s*卷|卷\s*([一二三四五六七八九十百千万零〇\d]+)|(\d+))$"
+)
+# 从完整卷名前缀里提取卷序号，如 "第一卷：归途" -> 1
+_PREFIX_VOL_ORDINAL_RE = re.compile(
+    r"^(?:第\s*([一二三四五六七八九十百千万零〇\d]+)\s*卷|卷\s*([一二三四五六七八九十百千万零〇\d]+))"
+    r"(?:$|[\s:：·•._\-—])"
+)
+# 从表格操作列编辑链接里提取 item_id，如 /main/writer/{book}/publish/{item_id}/
+_PUBLISH_ITEM_ID_RE = re.compile(r"/publish/(\d+)")
+
+# 删除章节接口 URL 匹配（实测番茄作者后台接口路径均包含 delete 与 chapter/article/item）
+_DELETE_API_URL_RE = re.compile(
+    r"(?:delete[_-]?(?:chapter|article|item)|(?:chapter|article|item)[/_-]?delete|/delete/)",
+    re.I,
+)
+
+
+class DeleteTargetDriftError(RuntimeError):
+    """用户预览确认后、真正执行前，平台待删章节清单发生变化时抛出。"""
+
+
+def _parse_cn_or_int(token: str) -> int | None:
+    """将阿拉伯数字或中文数字转为正整数。"""
+    token = (token or "").strip()
+    if not token:
+        return None
+    if token.isdigit():
+        val = int(token)
+        return val if val > 0 else None
+    from fanqie_upload import _cn_to_int
+    val = _cn_to_int(token)
+    return val if val > 0 else None
+
+
+def extract_volume_ordinal(raw_name: str) -> int | None:
+    """仅当输入本身是纯卷序号（如 '第一卷'/'卷一'/'第2卷'/'2'）时返回正整数序号，否则返回 None。"""
+    s = (raw_name or "").strip()
+    if not s:
+        return None
+    m = _PURE_VOL_ORDINAL_RE.match(s)
+    if not m:
+        return None
+    tok = m.group(1) or m.group(2) or m.group(3)
+    return _parse_cn_or_int(tok)
+
+
+def extract_prefix_volume_ordinal(full_name: str) -> int | None:
+    """从完整分卷名前缀提取卷序号（如 '第二卷：归途续篇' -> 2），没有前缀则返回 None。"""
+    s = (full_name or "").strip()
+    if not s:
+        return None
+    m = _PREFIX_VOL_ORDINAL_RE.match(s)
+    if not m:
+        return None
+    tok = m.group(1) or m.group(2)
+    return _parse_cn_or_int(tok)
+
+
+def normalize_full_volume_name(raw_name: str) -> str:
+    """规范化完整分卷名用于精确对比：统一中英文冒号、移除空白并小写化。"""
+    s = (raw_name or "").strip()
+    if not s:
+        return ""
+    s = s.replace(":", "：")
+    s = re.sub(r"\s+", "", s)
+    return s.lower()
 
 
 def extract_pure_volume_name(raw_name: str) -> str:
@@ -59,28 +131,104 @@ def extract_pure_volume_name(raw_name: str) -> str:
 
 
 def normalize_volume_key(name: str) -> str:
-    """用于对比两个分卷名是否指向同一卷（提取纯卷名并去空白、小写化）。"""
+    """用于精确对比两个分卷的纯卷名（去空白、小写化；不做子串包含）。"""
     pure = extract_pure_volume_name(name)
     return re.sub(r"\s+", "", pure).lower()
 
 
 def volume_names_match(existing_full_name: str, target_name: str) -> bool:
-    """判断平台上已有分卷名（如 '第二卷：魔心'）是否匹配目标卷名。
+    """严格判断平台分卷名与目标卷名是否精确一致（禁止子串模糊匹配）。
 
-    支持：
-    - 完整匹配（忽略空格及中英文冒号差异）：'第一卷: 争命' == '第一卷：争命'
-    - 纯卷名匹配：'第一卷：争命' <-> '争命' / '01_卷一_争命'
-    - 前缀/子串匹配：'第一卷：争命' <-> '第一卷'
+    支持三类精确语义：
+    1. 规范化完整卷名完全相等：'第一卷: 归途' == '第一卷：归途'；
+    2. 目标本身是纯卷序号（'第一卷'/'卷一'/'1'）时，仅匹配前缀卷序号相等的卷；
+    3. 非纯卷序号时，提取出的纯卷名完全相等：'第一卷：归途' <-> '归途' / '01_卷一_归途'，
+       但 '第二卷：归途续篇' 与 '归途' 绝不匹配。
     """
     if not existing_full_name or not target_name:
         return False
-    a = re.sub(r"[\s:：·•_\-]+", "", existing_full_name).lower()
-    b = re.sub(r"[\s:：·•_\-]+", "", target_name).lower()
-    if a == b or (len(b) >= 2 and b in a) or (len(a) >= 2 and a in b):
+    if normalize_full_volume_name(existing_full_name) == normalize_full_volume_name(target_name):
         return True
+    target_ord = extract_volume_ordinal(target_name)
+    if target_ord is not None:
+        ex_ord = extract_prefix_volume_ordinal(existing_full_name)
+        return ex_ord is not None and ex_ord == target_ord
     ka = normalize_volume_key(existing_full_name)
     kb = normalize_volume_key(target_name)
-    return bool(ka and kb and (ka == kb or (len(kb) >= 2 and kb in ka)))
+    return bool(ka and kb and ka == kb)
+
+
+def resolve_unique_volume(vols: list[dict], volume_spec: str) -> dict:
+    """将用户输入的分卷标识精确解析为唯一的平台分卷记录（含唯一 volume_id）。
+
+    优先级（严格精确，无子串包含）：
+      1. volume_id 完全相等；
+      2. 规范化完整卷名完全相等；
+      3. 纯卷序号（如 '第一卷'/'卷一'/'1'）匹配卷名前缀序号，或按 vols 列表 1-based 序位匹配；
+      4. 纯卷名完全相等（如 '归途' 仅匹配 '第一卷：归途'，绝不匹配 '第二卷：归途续篇'）。
+
+    零匹配、存在歧义（多于 1 卷匹配）或缺少 volume_id 时一律抛 ValueError 停止。
+    """
+    spec = (volume_spec or "").strip()
+    if not spec:
+        raise ValueError("限定分卷不能为空")
+    if not vols:
+        raise ValueError(f"平台未返回分卷列表，无法唯一确定目标分卷「{spec}」")
+
+    def _finish(hits: list[dict], kind: str) -> dict:
+        if len(hits) > 1:
+            names = "、".join(
+                f"{v.get('volume_name') or '未命名'}(id={v.get('volume_id') or '无'})"
+                for v in hits
+            )
+            raise ValueError(
+                f"分卷「{spec}」存在歧义（按{kind}同时匹配到 {len(hits)} 个分卷：{names}），"
+                f"请改填完整分卷名或 volume_id"
+            )
+        chosen = hits[0]
+        if not str(chosen.get("volume_id") or "").strip():
+            raise ValueError(f"分卷「{chosen.get('volume_name') or spec}」缺少 volume_id，无法安全限定")
+        return chosen
+
+    # 1. 按 volume_id 精确匹配
+    id_hits = [v for v in vols if str(v.get("volume_id") or "").strip() == spec]
+    if id_hits:
+        return _finish(id_hits, "volume_id")
+
+    # 2. 按规范化完整卷名精确匹配
+    spec_full = normalize_full_volume_name(spec)
+    full_hits = [
+        v for v in vols
+        if normalize_full_volume_name(v.get("volume_name") or "") == spec_full
+    ]
+    if full_hits:
+        return _finish(full_hits, "完整卷名")
+
+    # 3. 纯卷序号匹配
+    spec_ord = extract_volume_ordinal(spec)
+    if spec_ord is not None:
+        ord_hits = [
+            v for v in vols
+            if extract_prefix_volume_ordinal(v.get("volume_name") or "") == spec_ord
+        ]
+        if ord_hits:
+            return _finish(ord_hits, "卷序号")
+        if 1 <= spec_ord <= len(vols):
+            return _finish([vols[spec_ord - 1]], "卷序位")
+        avail = "、".join(v.get("volume_name") or str(v.get("volume_id")) for v in vols)
+        raise ValueError(f"未找到第 {spec_ord} 卷（平台现有分卷：{avail}）")
+
+    # 4. 纯卷名精确匹配
+    spec_key = normalize_volume_key(spec)
+    pure_hits = [
+        v for v in vols
+        if spec_key and normalize_volume_key(v.get("volume_name") or "") == spec_key
+    ]
+    if pure_hits:
+        return _finish(pure_hits, "纯卷名")
+
+    avail = "、".join(v.get("volume_name") or str(v.get("volume_id")) for v in vols)
+    raise ValueError(f"未找到唯一匹配的分卷「{spec}」（平台现有分卷：{avail}）")
 
 
 def infer_volume_names_from_dir(directory: Path) -> list[str]:
@@ -127,7 +275,6 @@ def build_target_volumes_for_files(files: list[Path], base_dir: Path | None = No
                 if len(rel.parts) >= 2:
                     vol_name = extract_pure_volume_name(rel.parts[0]) or None
                 else:
-                    # 直接选中了单个卷目录：仅当目录名明显像分卷名时启用
                     bname = base_resolved.name
                     if re.search(r"(^\d+[_.\-\s]|卷|番外)", bname):
                         vol_name = extract_pure_volume_name(bname) or None
@@ -184,7 +331,6 @@ async def _dismiss_editor_tour(page) -> None:
                 break
         except Exception:
             break
-        # 优先按 Esc 直接跳过引导；如未消失再在引导容器内部点击按钮
         try:
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(300)
@@ -211,8 +357,9 @@ async def _dismiss_editor_tour(page) -> None:
 
 
 async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
-    """在新建章节编辑器页确保当前所属分卷为 target_vol_name。
+    """在新建章节编辑器页确保当前所属分卷精确匹配 target_vol_name。
 
+    严格精确匹配（避免把「归途续篇」误当成「归途」）；若列表出现多个同名歧义项则中止；
     若该分卷尚不存在，会自动在编辑器分卷弹窗中新建并选中。
     返回 (是否成功, 是否新建了分卷)。
     """
@@ -230,7 +377,6 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
     if volume_names_match(current_text, pure_target):
         return True, False
 
-    # 打开编辑器顶部的分卷选择/新建弹窗（先清掉可能挡住点击的新手引导浮层）
     await _dismiss_editor_tour(page)
     trigger = page.locator(".publish-header-volume-wrap-info-title").first
     modal = page.locator(".editor-volume.byte-modal").first
@@ -248,17 +394,26 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
 
     created = False
 
-    async def _find_item_index() -> int:
+    async def _find_matching_items() -> list[tuple[int, str]]:
         items = modal.locator(".editor-volume-list-item-normal")
         cnt = await items.count()
+        hits: list[tuple[int, str]] = []
         for idx in range(cnt):
             txt = (await items.nth(idx).locator("span").first.inner_text()).strip()
             if volume_names_match(txt, pure_target):
-                return idx
-        return -1
+                hits.append((idx, txt))
+        return hits
 
-    idx = await _find_item_index()
-    if idx < 0:
+    hits = await _find_matching_items()
+    if len(hits) > 1:
+        try:
+            await modal.locator('button:has-text("取消")').first.click()
+        except Exception:
+            pass
+        dup_names = "、".join(t for _, t in hits)
+        raise RuntimeError(f"编辑器分卷列表中「{pure_target}」存在歧义（同时匹配：{dup_names}），已中止以防发错卷")
+
+    if not hits:
         logger.info(f"  编辑器中未找到分卷「{pure_target}」，自动新建分卷…")
         await _add_volume_in_modal(
             page,
@@ -267,21 +422,19 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
             pure_target,
         )
         created = True
-        idx = await _find_item_index()
-        if idx < 0:
-            # 兜底尝试取消关闭弹窗，避免卡住后续操作
+        hits = await _find_matching_items()
+        if len(hits) != 1:
             try:
                 await modal.locator('button:has-text("取消")').first.click()
             except Exception:
                 pass
-            raise RuntimeError(f"新建分卷「{pure_target}」后未在列表中找到该分卷")
+            raise RuntimeError(f"新建分卷「{pure_target}」后未能唯一确认该分卷（命中 {len(hits)} 项）")
 
-    # 选中目标分卷
+    idx = hits[0][0]
     item = modal.locator(".editor-volume-list-item-normal").nth(idx)
     await item.click()
     await page.wait_for_timeout(300)
 
-    # 点击弹窗底部「确定」保存并切换
     ok_btn = modal.locator(".editor-volume-footer-buttons button.byte-btn-primary").first
     await ok_btn.click()
     await modal.wait_for(state="hidden", timeout=8000)
@@ -302,16 +455,7 @@ async def create_volumes_on_manage_page(
     *,
     dry_run: bool = False,
 ) -> dict:
-    """在章节管理页的「编辑分卷」弹窗中批量补齐缺失的分卷。
-
-    返回 dict:
-      {
-        "existing": [平台上已有的完整卷名],
-        "to_create": [待新建的纯卷名],
-        "created": [实际已新建的纯卷名],
-        "after": [操作后平台上的完整卷名],
-      }
-    """
+    """在章节管理页的「编辑分卷」弹窗中批量补齐缺失的分卷。"""
     from fanqie_upload import CHAPTER_MANAGE_URL_TPL, goto_with_login_retry
 
     clean_targets: list[str] = []
@@ -392,9 +536,212 @@ async def create_volumes_on_manage_page(
     }
 
 
+def verify_confirmed_delete_targets(
+    current_matched: list[dict],
+    confirmed_items: list[dict],
+    *,
+    confirmed_volume_id: str | None = None,
+) -> list[dict]:
+    """在真正删除前复核平台最新匹配清单与用户确认清单是否完全一致。
+
+    锁定 (volume_id, item_id) 与标题，任何新增、消失、改名或跨卷漂移均抛 DeleteTargetDriftError，
+    防止删除未经用户确认的章节。
+    """
+    if not confirmed_items:
+        raise ValueError("已确认待删清单为空，无法执行删除")
+
+    def _sig(ch: dict) -> tuple[str, str]:
+        vid = str(ch.get("volume_id") or "").strip()
+        iid = str(ch.get("item_id") or "").strip()
+        return vid, iid
+
+    confirmed_map: dict[tuple[str, str], dict] = {}
+    for ch in confirmed_items:
+        vid, iid = _sig(ch)
+        if not iid:
+            raise ValueError(f"待删章节「{ch.get('title') or ''}」缺少 item_id，无法锁定目标身份")
+        if confirmed_volume_id and vid != str(confirmed_volume_id).strip():
+            raise DeleteTargetDriftError(
+                f"章节「{ch.get('title') or iid}」所属卷 ID({vid}) 与确认分卷({confirmed_volume_id})不一致"
+            )
+        confirmed_map[(vid, iid)] = ch
+
+    current_map: dict[tuple[str, str], dict] = {}
+    for ch in current_matched:
+        vid, iid = _sig(ch)
+        if not iid:
+            raise DeleteTargetDriftError(f"平台章节「{ch.get('title') or ''}」缺少 item_id，请重新预览")
+        current_map[(vid, iid)] = ch
+
+    added = [current_map[k] for k in current_map if k not in confirmed_map]
+    removed = [confirmed_map[k] for k in confirmed_map if k not in current_map]
+    renamed = [
+        (confirmed_map[k], current_map[k])
+        for k in confirmed_map
+        if k in current_map
+        and (confirmed_map[k].get("title") or "").strip()
+        != (current_map[k].get("title") or "").strip()
+    ]
+
+    if added or removed or renamed:
+        parts: list[str] = []
+        if added:
+            sample = "、".join(c.get("title") or c.get("item_id", "") for c in added[:3])
+            parts.append(f"新增 {len(added)} 章（如 {sample}）")
+        if removed:
+            sample = "、".join(c.get("title") or c.get("item_id", "") for c in removed[:3])
+            parts.append(f"缺失 {len(removed)} 章（如 {sample}）")
+        if renamed:
+            old_c, new_c = renamed[0]
+            parts.append(f"标题变化 {len(renamed)} 章（如 {old_c.get('title')} -> {new_c.get('title')}）")
+        raise DeleteTargetDriftError(
+            "平台章节清单自预览确认后已发生变化（" + "；".join(parts) + "），已中止删除，请重新预览并确认"
+        )
+
+    # 严格返回用户确认清单内的目标（按章号倒序）
+    locked = list(confirmed_items)
+    locked.sort(key=lambda x: x["chapter_num"], reverse=True)
+    return locked
+
+
+def match_table_row_identity(
+    rows_info: list[dict],
+    target_item_id: str,
+    target_title: str,
+) -> tuple[int, str]:
+    """在当前页表格行快照中严格核验目标章节行身份（禁止仅凭章号模糊命中）。
+
+    rows_info 每项形如: {"row_idx": int, "title": str, "item_id": str}
+    返回值：
+      (row_idx >= 0, "ok")             -> 唯一确认命中该行
+      (-1, "not_on_page")              -> 当前页无此章，可继续翻页
+      (-2, "具体冲突/无法确认原因")     -> 身份冲突或无法唯一确认，必须立即停止删除
+    """
+    tid = str(target_item_id or "").strip()
+    ttitle = (target_title or "").strip()
+    if not tid or not ttitle:
+        return -2, "目标章节缺少 item_id 或标题，拒绝删除"
+
+    # 1. 优先按行内提取到的 item_id 精确匹配
+    id_hits = [r for r in rows_info if str(r.get("item_id") or "").strip() == tid]
+    if len(id_hits) > 1:
+        return -2, f"当前页出现 {len(id_hits)} 行相同 item_id({tid})，无法唯一确认"
+    if len(id_hits) == 1:
+        row = id_hits[0]
+        rtitle = (row.get("title") or "").strip()
+        if rtitle != ttitle:
+            return (
+                -2,
+                f"item_id={tid} 对应行标题为「{rtitle}」，与确认标题「{ttitle}」不一致，已中止以防误删",
+            )
+        return int(row["row_idx"]), "ok"
+
+    # 2. 若本页存在同标题行但携带了不同的 item_id，明确跳过/防误删
+    #    仅当行缺少 item_id（极少数无编辑链接状态）时才检查完整标题唯一匹配
+    no_id_title_hits = [
+        r for r in rows_info
+        if not str(r.get("item_id") or "").strip()
+        and (r.get("title") or "").strip() == ttitle
+    ]
+    if len(no_id_title_hits) > 1:
+        return -2, f"当前页存在 {len(no_id_title_hits)} 行无 item_id 且同名为「{ttitle}」，无法确认身份"
+    if len(no_id_title_hits) == 1:
+        # 确认本页没有带其他 item_id 的同名行造成混淆
+        other_same_title = [
+            r for r in rows_info
+            if str(r.get("item_id") or "").strip()
+            and (r.get("title") or "").strip() == ttitle
+        ]
+        if other_same_title:
+            return -2, f"当前页存在同名章节「{ttitle}」且 item_id 冲突，无法确认身份"
+        return int(no_id_title_hits[0]["row_idx"]), "ok"
+
+    return -1, "not_on_page"
+
+
+def interpret_delete_response(status: int, body_text: str) -> tuple[str, str]:
+    """解析番茄删除章节 HTTP 接口的业务结果。
+
+    返回 (state, detail)，state 为 'ok' / 'fail' / 'unknown'。
+    即使前端弹窗已关闭，只要接口返回 HTTP>=400 或 JSON code!=0 一律判 'fail'。
+    """
+    if status >= 400:
+        return "fail", f"删除接口 HTTP {status}"
+    raw = (body_text or "").strip()
+    if not raw:
+        return "unknown", "删除接口返回空响应体"
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return "unknown", f"删除接口响应非 JSON: {raw[:80]}"
+    if not isinstance(data, dict) or "code" not in data:
+        return "unknown", f"删除接口响应缺少 code 字段: {raw[:80]}"
+
+    code = data.get("code")
+    msg = (
+        data.get("message")
+        or data.get("msg")
+        or (data.get("data") if isinstance(data.get("data"), str) else "")
+        or ""
+    )
+    if code == 0 or str(code) == "0":
+        return "ok", "接口返回 code=0"
+    return "fail", f"接口拒绝(code={code})" + (f": {msg}" if msg else "")
+
+
+def reconcile_deleted_targets(
+    attempted_ok: list[dict],
+    attempted_unconfirmed: list[dict],
+    existing_failed: list[tuple[dict, str]],
+    after_items: list[dict] | None,
+    *,
+    reconcile_error: str | None = None,
+) -> dict:
+    """批末按 item_id 对账：核实本批宣称删除的章节是否真的从平台上消失。
+
+    - 若批末重拉列表失败（after_items is None 或 reconcile_error 非空）：
+      所有宣称成功或未确认的章节一律归入 unconfirmed，deleted 置空，绝不误报已删除。
+    - 若拉取成功：按 item_id 校验；仍在平台上的章节移入 failed，确认消失的才计入 deleted。
+    """
+    failed = list(existing_failed)
+    candidates = list(attempted_ok) + list(attempted_unconfirmed)
+
+    if after_items is None or reconcile_error:
+        err_msg = reconcile_error or "批末重新拉取章节列表失败，无法确认删除结果"
+        return {
+            "deleted": [],
+            "failed": failed,
+            "unconfirmed": candidates,
+            "reconcile_error": err_msg,
+        }
+
+    remaining_ids = {
+        str(it.get("item_id") or "").strip()
+        for it in after_items
+        if str(it.get("item_id") or "").strip()
+    }
+    deleted: list[dict] = []
+    unconfirmed: list[dict] = []
+
+    for ch in candidates:
+        iid = str(ch.get("item_id") or "").strip()
+        if not iid:
+            unconfirmed.append(ch)
+        elif iid in remaining_ids:
+            failed.append((ch, "批末对账发现该章仍在平台上（未真正删除）"))
+        else:
+            deleted.append(ch)
+
+    return {
+        "deleted": deleted,
+        "failed": failed,
+        "unconfirmed": unconfirmed,
+        "reconcile_error": None,
+    }
+
+
 async def _goto_manage_page_num(page, page_num: int) -> bool:
     """在章节管理页翻到指定页码（1 起）。"""
-    # 尝试点击页码或输入跳转页码
     if page_num <= 1:
         item = page.locator(".arco-pagination-item, .byte-pagination-item").filter(
             has_text=re.compile(r"^1$")
@@ -406,7 +753,6 @@ async def _goto_manage_page_num(page, page_num: int) -> bool:
                 await page.wait_for_timeout(1200)
         return True
 
-    # 优先用页码列表直接点
     item = page.locator(".arco-pagination-item, .byte-pagination-item").filter(
         has_text=re.compile(rf"^{page_num}$")
     ).first
@@ -415,7 +761,6 @@ async def _goto_manage_page_num(page, page_num: int) -> bool:
         await page.wait_for_timeout(1200)
         return True
 
-    # 否则用「下一页」按钮翻页
     next_btn = page.locator(
         ".arco-pagination-item-next, .byte-pagination-item-next, button[aria-label='下一页']"
     ).first
@@ -428,43 +773,141 @@ async def _goto_manage_page_num(page, page_num: int) -> bool:
     return False
 
 
+async def _await_delete_confirmation(page, confirm_modal, *, timeout_s: float = 10.0) -> tuple[str, str]:
+    """点击删除确认按钮后等待平台业务接口响应，优先于弹窗关闭判定。
+
+    返回 (state, detail)，state 为 'ok' / 'fail' / 'unconfirmed'。
+    """
+    verdict: dict[str, str] = {}
+    grab_tasks: list = []
+
+    def _on_response(resp):
+        try:
+            url = resp.url
+            req_method = (resp.request.method or "").upper()
+            if _DELETE_API_URL_RE.search(url) or (
+                req_method in ("POST", "DELETE") and "delete" in url.lower()
+            ):
+                async def _grab(r=resp):
+                    try:
+                        txt = await r.text()
+                    except Exception:
+                        txt = ""
+                    st, det = interpret_delete_response(r.status, txt)
+                    if st in ("ok", "fail") and "state" not in verdict:
+                        verdict["state"] = st
+                        verdict["detail"] = det
+
+                grab_tasks.append(asyncio.create_task(_grab()))
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
+    try:
+        del_btn = confirm_modal.locator("button.arco-btn-primary").first
+        await del_btn.click()
+
+        deadline = time.monotonic() + timeout_s
+        modal_closed_at: float | None = None
+
+        while time.monotonic() < deadline:
+            if verdict.get("state") == "fail":
+                return "fail", verdict["detail"]
+
+            try:
+                modal_visible = await confirm_modal.is_visible()
+            except Exception:
+                modal_visible = False
+
+            if not modal_visible and modal_closed_at is None:
+                modal_closed_at = time.monotonic()
+
+            if verdict.get("state") == "ok" and not modal_visible:
+                return "ok", verdict["detail"]
+
+            # 检查瞬态错误 toast（及时捕获拒绝文案）
+            toast_err = await page.evaluate(r"""() => {
+                const els = Array.from(document.querySelectorAll('.arco-message, .byte-message, .arco-notification'))
+                    .filter(el => el.offsetWidth || el.offsetHeight);
+                for (const el of els) {
+                    const t = (el.innerText || '').trim();
+                    if (/失败|不可|无法|禁止|错误|限制|异常|拒绝/.test(t)) return t;
+                }
+                return '';
+            }""")
+            if toast_err:
+                return "fail", f"平台提示拒绝删除: {toast_err}"
+
+            # 弹窗关闭后给接口响应留 2.5 秒宽限窗，避免盲等整个 timeout_s
+            if modal_closed_at is not None and (time.monotonic() - modal_closed_at) >= 2.5:
+                break
+
+            await page.wait_for_timeout(200)
+
+        # 再等待已在途的响应 body 抓取收尾
+        if grab_tasks:
+            await asyncio.gather(*grab_tasks, return_exceptions=True)
+
+        if verdict.get("state") == "fail":
+            return "fail", verdict["detail"]
+        if verdict.get("state") == "ok":
+            return "ok", verdict["detail"]
+
+        if modal_closed_at is not None:
+            return "unconfirmed", "弹窗已关闭但未收到明确的删除接口成功响应（待批末对账核实）"
+        return "fail", "点击确认删除后超时未收到平台响应"
+    finally:
+        try:
+            page.remove_listener("response", _on_response)
+        except Exception:
+            pass
+        for t in grab_tasks:
+            if not t.done():
+                t.cancel()
+
+
 async def _find_and_delete_row_in_current_volume(
     page,
-    target_cnum: int,
+    target_item_id: str,
     target_title: str,
-) -> tuple[bool, str]:
-    """在当前分卷的章节管理表格中查找目标章节并执行删除。
+) -> tuple[str, str]:
+    """在当前分卷的章节管理表格中按 (item_id, 完整标题) 严格查找目标行并执行删除。
 
-    最多翻阅 80 页（覆盖 1000+ 章）。返回 (是否删除成功, 错误或状态说明)。
+    返回 (state, detail)，state 为 'ok' / 'fail' / 'unconfirmed'。
     """
-    from fanqie_upload import chapter_title_num
-
-    # 先回到第 1 页开始找
     await _goto_manage_page_num(page, 1)
 
-    for page_idx in range(1, 81):
+    for _page_idx in range(1, 81):
         try:
             await page.wait_for_selector("tbody tr", timeout=10000)
         except Exception:
-            return False, "当前分卷章节表格为空"
+            return "fail", "当前分卷章节表格为空"
 
-        rows = page.locator("tbody tr")
-        row_cnt = await rows.count()
-        match_idx = -1
-        for r in range(row_cnt):
-            row = rows.nth(r)
-            first_td = row.locator("td").first
-            txt = (await first_td.inner_text()).strip()
-            cnum = chapter_title_num(txt)
-            if (target_title and txt == target_title) or (cnum is not None and cnum == target_cnum):
-                match_idx = r
-                break
+        rows_info = await page.evaluate(r"""() => {
+            const trs = Array.from(document.querySelectorAll('tbody tr'));
+            return trs.map((tr, idx) => {
+                const td0 = tr.querySelector('td');
+                const title = td0 ? (td0.innerText || '').trim() : '';
+                const link = tr.querySelector('a[href*="/publish/"]');
+                let itemId = '';
+                if (link) {
+                    const href = link.getAttribute('href') || '';
+                    const m = href.match(/\/publish\/(\d+)/);
+                    if (m) itemId = m[1];
+                }
+                return { row_idx: idx, title, item_id: itemId };
+            });
+        }""")
+
+        match_idx, reason = match_table_row_identity(rows_info, target_item_id, target_title)
+        if match_idx == -2:
+            return "fail", reason
 
         if match_idx >= 0:
-            row = rows.nth(match_idx)
+            row = page.locator("tbody tr").nth(match_idx)
             del_icon = row.locator(".auto-editor-chapter-delete, .icon-delete, .tomato-delete").first
             if await del_icon.count() == 0:
-                return False, "该章节行未找到删除按钮（平台可能禁止删除）"
+                return "fail", "该章节行未找到删除按钮（平台可能禁止删除）"
 
             await del_icon.click()
             confirm_modal = page.locator(".arco-modal.global-confirm-modal, .arco-modal").filter(
@@ -473,36 +916,13 @@ async def _find_and_delete_row_in_current_volume(
             try:
                 await confirm_modal.wait_for(state="visible", timeout=6000)
             except Exception:
-                return False, "点击删除后未弹出确认框（可能受平台限制）"
+                return "fail", "点击删除后未弹出确认框（可能受平台限制）"
 
-            del_btn = confirm_modal.locator("button.arco-btn-primary").first
-            await del_btn.click()
+            state, detail = await _await_delete_confirmation(page, confirm_modal)
+            await page.wait_for_timeout(400)
+            return state, detail
 
-            # 等待弹窗关闭与列表刷新
-            try:
-                await confirm_modal.wait_for(state="hidden", timeout=10000)
-            except Exception:
-                return False, "点击确认删除后弹窗未关闭"
-
-            await page.wait_for_timeout(900)
-            # 确认页面无明显拒绝删除的错误 toast
-            toast_err = await page.evaluate(r"""() => {
-                const els = Array.from(document.querySelectorAll('.arco-message, .byte-message, .arco-notification'))
-                    .filter(el => el.offsetWidth || el.offsetHeight);
-                for (const el of els) {
-                    const t = (el.innerText || '').trim();
-                    if (/失败|不可|无法|禁止|错误|限制|异常/.test(t)) return t;
-                }
-                return '';
-            }""")
-            if toast_err:
-                return False, f"平台拒绝删除: {toast_err}"
-            return True, "已删除"
-
-        # 当前页未找到，尝试翻下一页
-        next_btn = page.locator(
-            ".arco-pagination-item-next, .byte-pagination-item-next"
-        ).first
+        next_btn = page.locator(".arco-pagination-item-next, .byte-pagination-item-next").first
         if await next_btn.count() == 0:
             break
         cls = (await next_btn.get_attribute("class")) or ""
@@ -511,7 +931,7 @@ async def _find_and_delete_row_in_current_volume(
         await next_btn.click()
         await page.wait_for_timeout(1200)
 
-    return False, f"翻页未找到第 {target_cnum} 章（{target_title}）"
+    return "fail", f"翻页未找到目标章节（item_id={target_item_id}, {target_title}）"
 
 
 async def delete_chapters_on_manage_page(
@@ -520,6 +940,8 @@ async def delete_chapters_on_manage_page(
     chapter_spec: str,
     *,
     volume_name: str | None = None,
+    confirmed_items: list[dict] | None = None,
+    confirmed_volume_id: str | None = None,
     dry_run: bool = False,
     delay: float = 1.2,
     cancel_check: Callable[[], bool] | None = None,
@@ -528,9 +950,10 @@ async def delete_chapters_on_manage_page(
     """按章节号范围（如 '96-188'）批量删除番茄作家后台章节。
 
     安全机制：
-    - 默认按章号倒序（从大到小）删除，避免删除前章引起顺序错位；
-    - 支持按分卷过滤；
-    - dry_run=True 时仅拉取并预览将删清单，不改动平台任何数据；
+    - 限定分卷时必须唯一解析为 volume_id，严格按 volume_id 筛选；无法确定或有歧义直接停止；
+    - 传入 confirmed_items / confirmed_volume_id 时，执行前复核平台清单，漂移即抛 DeleteTargetDriftError；
+    - 表格定位严格核验 (item_id, 完整标题)，绝不凭章号模糊命中；
+    - 单章删除校验平台删除接口业务 code==0，批末重新拉取列表按 item_id 对账；
     - 连续失败 3 次自动熔断，支持 cancel_check 随时停止。
     """
     from fanqie_upload import (
@@ -550,42 +973,81 @@ async def delete_chapters_on_manage_page(
         return any(lo <= n <= hi for lo, hi in intervals)
 
     items, _seed, vols = await fetch_chapter_items(page, book_id)
-    # 兜底：若接口没返回多卷列表导致条目未带 volume_name，尝试从页面当前选中卷补齐
-    fallback_vol = ""
-    if vols and len(vols) == 1:
-        fallback_vol = vols[0].get("volume_name") or ""
+
+    # 严格解析唯一目标分卷 ID（若用户指定了分卷或已锁定 confirmed_volume_id）
+    target_vol: dict | None = None
+    target_vol_id: str | None = None
+    if confirmed_volume_id:
+        target_vol = resolve_unique_volume(vols, str(confirmed_volume_id))
+        target_vol_id = str(target_vol["volume_id"]).strip()
+    elif volume_name:
+        target_vol = resolve_unique_volume(vols, volume_name)
+        target_vol_id = str(target_vol["volume_id"]).strip()
+
     matched: list[dict] = []
     seen_vols: list[str] = []
     for it in items:
-        title = it.get("title") or ""
+        title = (it.get("title") or "").strip()
         cnum = chapter_title_num(title)
-        vname = it.get("volume_name") or fallback_vol
+        vid = str(it.get("volume_id") or "").strip()
+        vname = (it.get("volume_name") or "").strip()
         if vname and vname not in seen_vols:
             seen_vols.append(vname)
         if cnum is None or not _in_spec(cnum):
             continue
-        if volume_name and vname and not volume_names_match(vname, volume_name):
-            continue
+        if target_vol_id is not None:
+            # 严格按 volume_id 筛选：缺失 volume_id 或不相等一律排除
+            if vid != target_vol_id:
+                continue
         matched.append({
             "chapter_num": cnum,
             "title": title,
+            "volume_id": vid,
             "volume_name": vname,
             "status": it.get("status"),
-            "item_id": it.get("item_id") or "",
+            "item_id": str(it.get("item_id") or "").strip(),
         })
 
-    # 按章号倒序排列（先删大章号，最安全；且与番茄后台默认倒序列表一致，命中极快）
+    # 按章号倒序排列（先删大章号，最安全；且与番茄后台默认倒序列表一致）
     matched.sort(key=lambda x: x["chapter_num"], reverse=True)
 
-    if dry_run or not matched:
+    if dry_run:
         return {
             "total_fetched": len(items),
             "seen_volumes": seen_vols,
+            "target_volume_id": target_vol_id,
+            "target_volume_name": (target_vol.get("volume_name") if target_vol else None),
             "matched": matched,
             "deleted": [],
             "failed": [],
+            "unconfirmed": [],
+            "reconcile_error": None,
             "cancelled": False,
         }
+
+    # 若调用方传入了用户确认过的清单，执行前严格复核漂移
+    if confirmed_items is not None:
+        targets = verify_confirmed_delete_targets(
+            matched, confirmed_items, confirmed_volume_id=target_vol_id
+        )
+    else:
+        if not matched:
+            return {
+                "total_fetched": len(items),
+                "seen_volumes": seen_vols,
+                "target_volume_id": target_vol_id,
+                "target_volume_name": (target_vol.get("volume_name") if target_vol else None),
+                "matched": [],
+                "deleted": [],
+                "failed": [],
+                "unconfirmed": [],
+                "reconcile_error": None,
+                "cancelled": False,
+            }
+        for ch in matched:
+            if not ch["item_id"]:
+                raise ValueError(f"章节「{ch['title']}」缺少 item_id，无法安全删除")
+        targets = matched
 
     url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
     if not await goto_with_login_retry(page, url):
@@ -593,25 +1055,25 @@ async def delete_chapters_on_manage_page(
     await page.wait_for_selector("tr td", timeout=15000)
     await page.wait_for_timeout(800)
 
-    deleted: list[dict] = []
+    attempted_ok: list[dict] = []
+    attempted_unconfirmed: list[dict] = []
     failed: list[tuple[dict, str]] = []
     cancelled = False
     consec_fail = 0
     current_vol_selected: str | None = None
-    total = len(matched)
+    total = len(targets)
     has_multi_vols = bool(vols and len(vols) > 1)
 
-    for idx, ch in enumerate(matched, 1):
+    for idx, ch in enumerate(targets, 1):
         if cancel_check and cancel_check():
             logger.info("用户取消批量删除，已安全停止。")
             cancelled = True
             break
 
-        cnum = ch["chapter_num"]
         title = ch["title"]
         vname = ch["volume_name"]
+        iid = ch["item_id"]
 
-        # 多卷作品先切到该章所属分卷
         if has_multi_vols and vname and vname != current_vol_selected:
             ok_sel = await select_volume(page, vname)
             if not ok_sel:
@@ -626,12 +1088,16 @@ async def delete_chapters_on_manage_page(
             current_vol_selected = vname
             await page.wait_for_timeout(1200)
 
-        logger.info(f"[删章 {idx}/{total}] {title}（卷: {vname or '默认'}）")
-        ok, msg = await _find_and_delete_row_in_current_volume(page, cnum, title)
-        if ok:
-            deleted.append(ch)
+        logger.info(f"[删章 {idx}/{total}] {title}（卷: {vname or '默认'}, id={iid}）")
+        state, msg = await _find_and_delete_row_in_current_volume(page, iid, title)
+        if state == "ok":
+            attempted_ok.append(ch)
             consec_fail = 0
-            logger.info(f"  ✓ 已删除: {title}")
+            logger.info(f"  ✓ 接口确认已删除: {title}")
+        elif state == "unconfirmed":
+            attempted_unconfirmed.append(ch)
+            consec_fail = 0
+            logger.warning(f"  ? 暂未收到接口确认（待批末对账）: {title} -> {msg}")
         else:
             failed.append((ch, msg))
             consec_fail += 1
@@ -647,13 +1113,44 @@ async def delete_chapters_on_manage_page(
                 pass
 
         if delay > 0 and idx < total:
+            if cancel_check and cancel_check():
+                logger.info("用户取消批量删除，已安全停止。")
+                cancelled = True
+                break
             await page.wait_for_timeout(int(delay * 1000))
 
+    # 批末按 item_id 重新拉取平台章节列表对账
+    after_items = None
+    reconcile_err = None
+    if attempted_ok or attempted_unconfirmed:
+        try:
+            after_items, _seed2, _vols2 = await fetch_chapter_items(page, book_id)
+        except Exception as e:
+            reconcile_err = f"批末重拉章节列表对账失败: {e}"
+            logger.error(reconcile_err)
+
+    rec = reconcile_deleted_targets(
+        attempted_ok, attempted_unconfirmed, failed, after_items,
+        reconcile_error=reconcile_err,
+    )
+    if rec["unconfirmed"]:
+        logger.warning(f"批末对账未确认 {len(rec['unconfirmed'])} 章（未计入已删除）")
+    else:
+        logger.info(
+            f"批末对账完成: 确认已删除 {len(rec['deleted'])} 章，失败 {len(rec['failed'])} 章"
+        )
+
     return {
-        "matched": matched,
-        "deleted": deleted,
-        "failed": failed,
-        "cancelled": cancelled,
+        "total_fetched": len(items),
+        "seen_volumes": seen_vols,
+        "target_volume_id": target_vol_id,
+        "target_volume_name": (target_vol.get("volume_name") if target_vol else None),
+        "matched": targets,
+        "deleted": rec["deleted"],
+        "failed": rec["failed"],
+        "unconfirmed": rec["unconfirmed"],
+        "reconcile_error": rec["reconcile_error"],
+        "cancelled": cancelled or bool(cancel_check and cancel_check()),
     }
 
 
@@ -687,6 +1184,8 @@ async def run_delete_chapters_session(
     chapter_spec: str,
     *,
     volume_name: str | None = None,
+    confirmed_items: list[dict] | None = None,
+    confirmed_volume_id: str | None = None,
     dry_run: bool = False,
     delay: float = 1.2,
     headless: bool = False,
@@ -706,6 +1205,8 @@ async def run_delete_chapters_session(
                 book_id,
                 chapter_spec,
                 volume_name=volume_name,
+                confirmed_items=confirmed_items,
+                confirmed_volume_id=confirmed_volume_id,
                 dry_run=dry_run,
                 delay=delay,
                 cancel_check=cancel_check,
@@ -719,11 +1220,7 @@ async def run_delete_chapters_session(
 
 
 def compute_next_daily_run(times_str: str, now: datetime | None = None) -> datetime:
-    """根据逗号分隔的每日时间点（如 '08:00,20:00'）计算严格大于 now 的下一次触发时刻。
-
-    用于未签约作品的本地循环定时发布：今天还有未到的时间点则取今天最近的，
-    否则取明天最早的时间点。
-    """
+    """根据逗号分隔的每日时间点（如 '08:00,20:00'）计算严格大于 now 的下一次触发时刻。"""
     from fanqie_upload import validate_times
 
     times = validate_times(times_str)
@@ -759,37 +1256,144 @@ def compute_platform_max_chapter_num(items: list[dict]) -> int:
     return max_num
 
 
+def check_platform_continuity(items: list[dict]) -> tuple[int, list[str]]:
+    """发布前核查平台当前章节是否存在错位、中段缺号或重复章号。
+
+    复用 fanqie_upload.audit_chapter_positions，避免重复实现体检逻辑。
+    返回 (platform_max_num, issues)。issues 非空时调用方必须在首章提交前中止。
+    """
+    from fanqie_upload import audit_chapter_positions, chapter_title_num, compress_chapter_nums
+
+    if not items:
+        return 0, []
+
+    issues: list[str] = []
+    rep = audit_chapter_positions(items)
+    if rep.get("pending_bad"):
+        issues.append(f"平台未公开段有 {len(rep['pending_bad'])} 章位置与章号错位")
+    if rep.get("misplaced_pub"):
+        nums = [m.get("num") for m in rep["misplaced_pub"] if m.get("num") is not None]
+        issues.append(
+            f"平台已发布段有 {len(rep['misplaced_pub'])} 章位置错位"
+            + (f"（章号 {compress_chapter_nums(nums)}）" if nums else "")
+        )
+    if rep.get("order_break"):
+        ob = rep["order_break"]
+        issues.append(f"平台读者顺序在位置 {ob['at']} 断裂（影响 {ob['affected']} 章）")
+    if rep.get("sched_inverted"):
+        issues.append(f"平台未公开段存在 {len(rep['sched_inverted'])} 章排期倒挂")
+    if rep.get("sched_clash"):
+        issues.append(f"平台未公开段存在 {len(rep['sched_clash'])} 个发布时刻冲突")
+
+    # 额外检查已发布/待发布数字章号的中段缺号与重复章号
+    seen: dict[int, int] = {}
+    for it in items:
+        cnum = chapter_title_num(it.get("title") or "")
+        if cnum is not None:
+            seen[cnum] = seen.get(cnum, 0) + 1
+
+    max_num = max(seen.keys()) if seen else 0
+    dups = sorted(n for n, cnt in seen.items() if cnt > 1)
+    if dups:
+        issues.append(f"平台存在重复章号：{compress_chapter_nums(dups)}")
+    if max_num > 0:
+        missing = sorted(set(range(1, max_num + 1)) - set(seen.keys()))
+        if missing:
+            issues.append(f"平台 1–{max_num} 章中段缺失章号：{compress_chapter_nums(missing)}")
+
+    return max_num, issues
+
+
 def select_next_local_chapters(
     files: list[Path],
     parsed: list[tuple],
     platform_max_num: int,
     batch_size: int,
+    *,
+    skipped_files: list[Path] | None = None,
 ) -> tuple[list[Path], list[tuple], int]:
-    """按平台当前最大章号，从本地章节中选出紧接着的 batch_size 章。
+    """按平台当前最大章号选出严格连续的下一批 batch_size 章。
 
-    返回 (选中的文件列表, 选中的解析结果列表, 选完后本地仍剩余的未发章数)。
-    严格按章号 > platform_max_num 顺序选取，避免重复发布或跳章。
+    强制校验（任何一项不通过即抛 ValueError 在首章提交前中止）：
+    1. 不允许存在 parse_md_files 跳过的不可读文件（否则可能静默跨过中间章节）；
+    2. 不允许存在章号重复或顺序倒置（如 [12, 11]）；
+    3. 必须严格从 platform_max_num + 1 开始逐章递增（如平台到 10 时，[12, 13] 缺 11、[11, 13] 缺 12 均中止）。
     """
+    from fanqie_upload import compress_chapter_nums
+
     if batch_size <= 0:
         raise ValueError(f"每次发布章数必须为正整数，当前: {batch_size}")
 
-    pending_indices: list[int] = []
+    if skipped_files:
+        names = "、".join(Path(f).name for f in skipped_files[:5])
+        more = f" 等共 {len(skipped_files)} 个文件" if len(skipped_files) > 5 else ""
+        raise ValueError(
+            f"本地存在无法读取的章节文件（{names}{more}），为防静默跳章已中止，请修复文件权限/编码后重试"
+        )
+
+    pending: list[tuple[int, int]] = []  # (原索引, 章号)
+    unnumbered: list[str] = []
     for idx, item in enumerate(parsed):
         cnum_raw = item[0]
         if cnum_raw is None:
+            unnumbered.append(Path(files[idx]).name)
             continue
         try:
             cnum = int(cnum_raw)
         except (TypeError, ValueError):
+            unnumbered.append(Path(files[idx]).name)
             continue
         if cnum > platform_max_num:
-            pending_indices.append(idx)
+            pending.append((idx, cnum))
 
-    chosen = pending_indices[:batch_size]
-    remaining = max(0, len(pending_indices) - len(chosen))
+    if unnumbered and pending:
+        names = "、".join(unnumbered[:5])
+        raise ValueError(f"本地目录存在无法解析章号的文件（{names}），为防错序已中止")
+
+    if not pending:
+        return [], [], 0
+
+    # 检查待发队列中的重复章号与倒序（必须在切片前全量检测，避免 [12, 11] 等错序混入）
+    seen_nums: set[int] = set()
+    dup_nums: list[int] = []
+    out_of_order: list[str] = []
+    prev_num: int | None = None
+    for _, cnum in pending:
+        if cnum in seen_nums:
+            dup_nums.append(cnum)
+        seen_nums.add(cnum)
+        if prev_num is not None and cnum < prev_num:
+            out_of_order.append(f"第{prev_num}章 -> 第{cnum}章")
+        prev_num = cnum
+
+    if dup_nums:
+        raise ValueError(
+            f"本地待发章节存在重复章号（{compress_chapter_nums(sorted(set(dup_nums)))}），已中止以防重发/错位"
+        )
+    if out_of_order:
+        raise ValueError(
+            f"本地待发章节存在倒序（{'；'.join(out_of_order[:3])}），已中止以防永久错位"
+        )
+
+    # 校验本批目标严格从 platform_max_num + 1 起逐章连续
+    chosen = pending[:batch_size]
+    expected = platform_max_num + 1
+    missing_nums: list[int] = []
+    for _, cnum in chosen:
+        if cnum > expected:
+            missing_nums.extend(range(expected, cnum))
+        expected = max(expected, cnum) + 1
+
+    if missing_nums:
+        raise ValueError(
+            f"本地待发章节不连续（平台末章为第{platform_max_num}章，缺失第 {compress_chapter_nums(missing_nums)} 章），"
+            f"为避免在平台留下永久缺口，已在首章提交前中止"
+        )
+
+    remaining = max(0, len(pending) - len(chosen))
     return (
-        [files[i] for i in chosen],
-        [parsed[i] for i in chosen],
+        [files[i] for i, _ in chosen],
+        [parsed[i] for i, _ in chosen],
         remaining,
     )
 
@@ -810,11 +1414,7 @@ async def run_local_schedule_once(
     progress_cb: Callable[[int, int], None] | None = None,
     err_tag_prefix: str = "local_sched",
 ) -> dict:
-    """执行一轮「未签约作品本地定时发布」：自动查平台末章并立即发布后续 batch_size 章。
-
-    不依赖番茄后台的「定时发布」开关（走立即发布路径），并复用 run_creation_batch 的
-    防漏章逐章确认、自动建卷/切卷与批末对账。
-    """
+    """执行一轮「未签约作品本地定时发布」：先查平台缺口与本地连续性，再发布后续 batch_size 章。"""
     from playwright.async_api import async_playwright
     from fanqie_upload import (
         NEW_CHAPTER_URL_TPL,
@@ -832,6 +1432,8 @@ async def run_local_schedule_once(
     directory = Path(directory)
     raw_files = get_md_files(directory)
     files, parsed = parse_md_files(raw_files)
+    kept_set = set(files)
+    skipped_files = [f for f in raw_files if f not in kept_set]
     if auto_unique:
         parsed = deduplicate_titles(parsed)
 
@@ -840,9 +1442,15 @@ async def run_local_schedule_once(
         page = await context.new_page()
         try:
             items, _seed, _vols = await fetch_chapter_items(page, book_id)
-            max_num = compute_platform_max_chapter_num(items)
+            max_num, plat_issues = check_platform_continuity(items)
+            if plat_issues:
+                raise RuntimeError(
+                    "平台已有章节存在缺口或错位，已中止续发（请先用「检查缺口 / 章节重排…」处理）：\n  · "
+                    + "\n  · ".join(plat_issues)
+                )
+
             sub_files, sub_parsed, remaining = select_next_local_chapters(
-                files, parsed, max_num, batch_size
+                files, parsed, max_num, batch_size, skipped_files=skipped_files
             )
             if dry_run or not sub_parsed:
                 return {
@@ -852,6 +1460,7 @@ async def run_local_schedule_once(
                     "success": 0,
                     "failed": 0,
                     "fail_list": [],
+                    "cancelled": bool(cancel_check and cancel_check()),
                 }
 
             new_chapter_url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
@@ -885,6 +1494,7 @@ async def run_local_schedule_once(
                 "success": success,
                 "failed": failed,
                 "fail_list": fail_list,
+                "cancelled": bool(cancel_check and cancel_check()),
             }
         finally:
             await close_browser_safely(browser)
@@ -962,8 +1572,8 @@ async def run_local_schedule_loop(
             f"本地剩余 {res['remaining']} 章"
         )
         log_fail_list(res["fail_list"])
-        if res["failed"] > 0:
-            logger.warning("[本地定时] 本轮出现失败章节，已自动停止循环以防错位。")
+        if res["failed"] > 0 or res.get("cancelled"):
+            logger.warning("[本地定时] 本轮出现失败或取消，已自动停止循环以防错位。")
             return
         if res["remaining"] <= 0:
             logger.info("[本地定时] 全书已全部发布完毕，自动退出循环。")

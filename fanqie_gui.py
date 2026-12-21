@@ -4283,13 +4283,6 @@ class FanqieGUI:
         delay = self._cfg.get("delay_between_chapters", 3)
         max_retries = self._cfg.get("max_retries", 2)
 
-        self._cancel_requested = False
-        self._install_log_handler()
-        try:
-            self._nb.select(1)
-        except Exception:
-            pass
-
         async def job():
             logger.info(
                 f"[每日循环] 到达 {anchor:%Y-%m-%d %H:%M}，开始自动续发 {batch_size} 章（立即发布）…"
@@ -4311,20 +4304,24 @@ class FanqieGUI:
             )
 
         def after_job(res):
-            self._remove_log_handler()
             sel = res.get("selected") or []
             ok_cnt = res.get("success", 0)
             fail_cnt = res.get("failed", 0)
             rem = res.get("remaining", 0)
-            cancelled = self._cancel_requested
+            # _tool_done 在 _set_uploading(False) 清空 _cancel_requested 前已保存取消态
+            cancelled = bool(getattr(self, "_last_tool_cancelled", False)) or bool(res.get("cancelled"))
+            if cancelled:
+                logger.warning(f"[每日循环] 用户已停止，本轮成功 {ok_cnt} 章，不再继续也不再预约次日任务。")
+                self.lbl_timer_status.configure(
+                    text=f"⏹ 循环已停止 · 本轮成功 {ok_cnt} 章", foreground=CLR_INK_SOFT)
+                return
             if not sel:
                 logger.info("[每日循环] 本地章节已全部发布完毕，自动停止循环。")
                 self.lbl_timer_status.configure(
                     text="✅ 全书已发完（每日循环结束）", foreground="green")
                 return
-            if cancelled or fail_cnt > 0:
-                reason = "用户取消" if cancelled else f"有 {fail_cnt} 章失败"
-                logger.warning(f"[每日循环] 本轮成功 {ok_cnt} 章，因{reason}停止循环（见日志）。")
+            if fail_cnt > 0:
+                logger.warning(f"[每日循环] 本轮成功 {ok_cnt} 章，因有 {fail_cnt} 章失败停止循环（见日志）。")
                 self.lbl_timer_status.configure(
                     text=f"⚠️ 循环已停 · 成功 {ok_cnt} 失败 {fail_cnt}", foreground="red")
                 return
@@ -4345,7 +4342,7 @@ class FanqieGUI:
             )
             self._timer_tick()
 
-        self._run_tool_task(job, after_job)
+        self._run_tool_task(job, after_job, cancellable=True, show_log=True)
 
     # -----------------------------------------------------------------------
     # 上传
@@ -5066,10 +5063,16 @@ class FanqieGUI:
             return None
         return self.books[idx]["bookId"]
 
-    def _run_tool_task(self, coro_factory, done_cb=None):
-        """把工具协程放到统一的 worker 上跑；无论成败都解除忙标志。"""
-        # 工具任务不读 _cancel_requested；安全检查结果写预览页
-        self._set_uploading(True, cancellable=False, show_log=False)
+    def _run_tool_task(self, coro_factory, done_cb=None, *, cancellable=False, show_log=False):
+        """把工具协程放到统一的 worker 上跑；无论成败都解除忙标志。
+
+        cancellable=True 时启用主按钮「停止」，并在 _tool_done 清空 _cancel_requested
+        之前保存取消态到 _last_tool_cancelled 与结果字典，防止取消信号被提前重置。
+        """
+        self._last_tool_cancelled = False
+        if show_log:
+            self._install_log_handler()
+        self._set_uploading(True, cancellable=cancellable, show_log=show_log)
 
         async def task():
             result, err = None, None
@@ -5078,12 +5081,19 @@ class FanqieGUI:
             except Exception as e:
                 logger.error("操作失败: " + str(e))
                 err = str(e)
-            self._after(0, self._tool_done, result, err, done_cb)
+            self._after(0, self._tool_done, result, err, done_cb, show_log)
 
         self.worker.submit(task())
 
-    def _tool_done(self, result, err, done_cb):
+    def _tool_done(self, result, err, done_cb, remove_log=False):
+        # 必须在 _set_uploading(False) 重置 _cancel_requested 之前保存取消态
+        was_cancelled = bool(self._cancel_requested)
+        self._last_tool_cancelled = was_cancelled
+        if isinstance(result, dict) and was_cancelled:
+            result["cancelled"] = True
         self._set_uploading(False)
+        if remove_log:
+            self._remove_log_handler()
         if err:
             self._notify("error", "操作失败", err)
         elif done_cb:
@@ -5419,21 +5429,29 @@ class FanqieGUI:
                         f"（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
                 self._set_preview("\n".join(preview_lines))
 
+                confirmed_items = list(matched)
+                confirmed_vol_id = res.get("target_volume_id")
+                vol_tip = (
+                    f"限定分卷：{res.get('target_volume_name')} (id={confirmed_vol_id})\n"
+                    if confirmed_vol_id else ""
+                )
                 confirm_msg = (
-                    f"即将按倒序删除以下 {len(matched)} 个章节：\n"
-                    f"范围：第 {matched[-1]['chapter_num']} 章 ～ 第 {matched[0]['chapter_num']} 章\n"
-                    f"首条：{matched[0]['title']}\n"
-                    f"末条：{matched[-1]['title']}\n\n"
+                    f"即将按倒序删除以下 {len(confirmed_items)} 个章节：\n"
+                    f"{vol_tip}"
+                    f"范围：第 {confirmed_items[-1]['chapter_num']} 章 ～ 第 {confirmed_items[0]['chapter_num']} 章\n"
+                    f"首条：{confirmed_items[0]['title']}\n"
+                    f"末条：{confirmed_items[-1]['title']}\n\n"
                     f"⚠ 删除不可恢复（且当月打卡字数不计入）！确定继续吗？"
                 )
                 if not self._ask_yes_no("确认批量删除章节", confirm_msg):
                     return
 
-                self._cancel_requested = False
-
                 async def run_del():
                     return await run_delete_chapters_session(
-                        book_id, spec, volume_name=vol, dry_run=False,
+                        book_id, spec, volume_name=vol,
+                        confirmed_items=confirmed_items,
+                        confirmed_volume_id=confirmed_vol_id,
+                        dry_run=False,
                         delay=1.2, headless=hl,
                         cancel_check=lambda: self._cancel_requested,
                         progress_cb=lambda done, tot: self._after(
@@ -5442,14 +5460,21 @@ class FanqieGUI:
                 def after_del(out):
                     d_ok = len(out.get("deleted") or [])
                     d_fail = len(out.get("failed") or [])
-                    cancelled = out.get("cancelled", False)
+                    d_unconf = len(out.get("unconfirmed") or [])
+                    rec_err = out.get("reconcile_error")
+                    cancelled = bool(getattr(self, "_last_tool_cancelled", False)) or bool(out.get("cancelled"))
                     status = "已取消" if cancelled else "删除完成"
+                    summary = f"确认已删除 {d_ok} 章，失败 {d_fail} 章"
+                    if d_unconf:
+                        summary += f"，未确认 {d_unconf} 章"
+                    if rec_err:
+                        summary += f"\n⚠ {rec_err}"
                     self._notify(
-                        "info" if d_fail == 0 else "warning",
+                        "info" if (d_fail == 0 and d_unconf == 0) else "warning",
                         f"批量删章{status}",
-                        f"成功删除 {d_ok} 章，失败 {d_fail} 章。\n详细记录见下方「运行日志」。")
+                        summary + "\n详细记录见下方「运行日志」。")
 
-                self._run_tool_task(run_del, after_del)
+                self._run_tool_task(run_del, after_del, cancellable=True, show_log=True)
 
             self._set_preview(f"正在查询平台章节（范围 {spec}）…")
             self._run_tool_task(survey, after_survey)
