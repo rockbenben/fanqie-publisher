@@ -545,8 +545,37 @@ def test_volume_safety():
             parser.parse_args(flags), cfg) is expected)
 
 
+def test_default_volume_rename_plan() -> None:
+    print("== 新书默认分卷识别与原地改名规划 ==")
+    check("识别 第一卷：默认", fe.is_default_volume_name("第一卷：默认"))
+    check("识别 默认", fe.is_default_volume_name("默认"))
+    check("非默认分卷 第一卷：争命", not fe.is_default_volume_name("第一卷：争命"))
+
+    # 0 章新书自带「第一卷：默认」，目录为「第一卷：争命」「第二卷：魔心」时应允许先改名再建第二卷
+    planned = fe.plan_volume_creation(["第一卷：默认"], ["第一卷：争命", "第二卷：魔心"])
+    check(
+        "默认卷允许被同序号第一卷：争命原地改名并接续第二卷",
+        planned == ["第一卷：争命", "第二卷：魔心"],
+        str(planned),
+    )
+
+    # 非默认分卷「第一卷：争命」仍然拒绝同卷异名冲突
+    check_raises(
+        "非默认分卷仍拒绝同卷异名冲突",
+        ValueError,
+        lambda: fe.plan_volume_creation(["第一卷：争命"], ["第一卷：别的名字"]),
+        "冲突",
+    )
+
+    # 定位可改名默认卷索引
+    check("找到同序号默认卷索引 0", fe._find_default_volume_index(["第一卷：默认"], "第一卷：争命") == 0)
+    check("无前缀目标找到默认卷索引 0", fe._find_default_volume_index(["第一卷：默认"], "争命") == 0)
+    check("不同序号不误改第一卷默认卷", fe._find_default_volume_index(["第一卷：默认"], "第二卷：魔心") == -1)
+
+
 def main() -> None:
     test_volume_safety()
+    test_default_volume_rename_plan()
     test_extract_pure_volume_name()
     test_issue1_unique_volume_resolution()
     test_issue2_continuity_and_gap_guards()

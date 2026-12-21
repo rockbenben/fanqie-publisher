@@ -120,6 +120,16 @@ def normalize_volume_key(name: str) -> str:
     return normalize_full_volume_name(_VOL_PREFIX_RE.sub("", name.strip()))
 
 
+def is_default_volume_name(full_name: str) -> bool:
+    """判断是否为新建作品自带的默认占位分卷（如 '第一卷：默认' / '默认'）。
+
+    番茄新建作品默认自带一个无章节的「第一卷：默认」，且平台禁止同时存在多个无章节分卷
+    （实测提示：暂不支持创建多个无章节的分卷）。首次遇到此类默认卷时应直接改名，
+    而非点击「新建分卷」。
+    """
+    return normalize_volume_key(full_name) in ("默认", "默认卷")
+
+
 def volume_names_match(existing_full_name: str, target_name: str) -> bool:
     """严格判断平台分卷名与目标卷名是否精确一致（禁止子串模糊匹配）。
 
@@ -227,13 +237,22 @@ def volume_target(raw: str) -> str:
 
 
 def plan_volume_creation(existing: list[str], targets: list[str]) -> list[str]:
-    """编辑器和手动建卷都要拒绝同名异卷、同卷异名和无法确认的卷号。"""
+    """编辑器和手动建卷都要拒绝同名异卷、同卷异名和无法确认的卷号。
+
+    例外：新建作品自带的「第一卷：默认」属于占位默认卷，允许被同序号（或无前缀）的
+    首个目标分卷原地改名替换，而非当成卷号冲突拦截。
+    """
     missing = []
+    # 记录已被改名占用的默认卷下标，避免同一个默认卷被多个目标重复占用
+    consumed_default_indices: set[int] = set()
     for target in targets:
         # 截断后可能命中另一卷，不能用输入框上限来决定卷名是否相同。
         if len(extract_pure_volume_name(target)) > MAX_VOLUME_NAME_LEN:
             raise ValueError(f"「{target}」的卷名超过 {MAX_VOLUME_NAME_LEN} 字，请缩短后再新建。")
-        names = existing + missing
+        active_existing = [
+            n for idx, n in enumerate(existing) if idx not in consumed_default_indices
+        ]
+        names = active_existing + missing
         hits = [n for n in names if volume_names_match(n, target)]
         if len(hits) > 1:
             raise ValueError(f"分卷「{target}」存在歧义，请核对卷号和卷名。")
@@ -242,6 +261,28 @@ def plan_volume_creation(existing: list[str], targets: list[str]) -> list[str]:
         ordinal = extract_prefix_volume_ordinal(target)
         if extract_volume_ordinal(target) is not None:
             raise ValueError(f"找不到指定分卷「{target}」，新建时请提供卷名。")
+
+        # 检查是否可原地改名某个未被占用的默认占位分卷（如「第一卷：默认」->「第一卷：争命」）
+        rename_idx: int | None = None
+        for idx, n in enumerate(existing):
+            if idx in consumed_default_indices or not is_default_volume_name(n):
+                continue
+            def_ord = extract_prefix_volume_ordinal(n)
+            if ordinal is None or def_ord == ordinal:
+                rename_idx = idx
+                break
+
+        if rename_idx is not None:
+            other_names = [
+                n for idx, n in enumerate(existing)
+                if idx != rename_idx and idx not in consumed_default_indices
+            ] + missing
+            if any(normalize_volume_key(n) == normalize_volume_key(target) for n in other_names):
+                raise ValueError(f"「{target}」与已有分卷重名，请核对目录和平台分卷。")
+            consumed_default_indices.add(rename_idx)
+            missing.append(target)
+            continue
+
         if ordinal is not None:
             numbers = [extract_prefix_volume_ordinal(n) for n in names]
             if (ordinal in numbers or any(normalize_volume_key(n) == normalize_volume_key(target) for n in names)
@@ -369,6 +410,51 @@ async def _add_volume_in_modal(page, modal_sel: str, add_btn_sel: str, pure_name
     await page.wait_for_timeout(500)
 
 
+async def _rename_volume_in_modal(page, modal_sel: str, item_locator, pure_name: str) -> None:
+    """在已打开的分卷弹窗内点击某分卷行的编辑图标，将其改名为 pure_name 并点对勾确认。
+
+    番茄分卷行的编辑图标 i.tomato-edit 默认通过 CSS :hover 显隐，必须先 hover 该行再点击。
+    """
+    modal = page.locator(modal_sel).first
+    try:
+        await item_locator.hover()
+        await page.wait_for_timeout(250)
+    except Exception:
+        pass
+    edit_icon = item_locator.locator("i.tomato-edit").first
+    try:
+        await edit_icon.wait_for(state="visible", timeout=3000)
+        await edit_icon.click()
+    except Exception:
+        await edit_icon.click(force=True)
+    await page.wait_for_timeout(400)
+
+    inp = modal.locator(
+        'input[placeholder="请输入分卷名字"], .chapter-volume-list-item-edit input, .editor-volume-list-item-edit input'
+    ).first
+    await inp.wait_for(state="visible", timeout=5000)
+    await inp.fill("")
+    await inp.fill(pure_name[:MAX_VOLUME_NAME_LEN])
+    await page.wait_for_timeout(200)
+
+    confirm_icon = modal.locator("i.tomato-confirm").first
+    await confirm_icon.wait_for(state="visible", timeout=5000)
+    await confirm_icon.click()
+    await page.wait_for_timeout(500)
+
+
+def _find_default_volume_index(vol_names: list[str], target_name: str) -> int:
+    """在当前分卷名列表中查找可被 target_name 原地改名的默认占位卷索引，未找到返回 -1。"""
+    target_ord = extract_prefix_volume_ordinal(target_name)
+    for idx, txt in enumerate(vol_names):
+        if not is_default_volume_name(txt):
+            continue
+        def_ord = extract_prefix_volume_ordinal(txt)
+        if target_ord is None or def_ord == target_ord:
+            return idx
+    return -1
+
+
 async def _dismiss_editor_tour(page) -> None:
     """关闭番茄编辑器首次进入时可能弹出的新手引导浮层（reactour）。
 
@@ -466,13 +552,21 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
             plan_volume_creation(names, [target_vol_name])
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
-        logger.info(f"  编辑器中未找到分卷「{pure_target}」，自动新建分卷…")
-        await _add_volume_in_modal(
-            page,
-            ".editor-volume.byte-modal",
-            ".editor-volume-footer-add-volume",
-            pure_target,
-        )
+        default_idx = _find_default_volume_index(names, target_vol_name)
+        if default_idx >= 0:
+            logger.info(f"  检测到默认分卷「{names[default_idx]}」，直接改名为「{pure_target}」…")
+            items = modal.locator(".editor-volume-list-item-normal")
+            await _rename_volume_in_modal(
+                page, ".editor-volume.byte-modal", items.nth(default_idx), pure_target
+            )
+        else:
+            logger.info(f"  编辑器中未找到分卷「{pure_target}」，自动新建分卷…")
+            await _add_volume_in_modal(
+                page,
+                ".editor-volume.byte-modal",
+                ".editor-volume-footer-add-volume",
+                pure_target,
+            )
         created = True
         hits = await _find_matching_items()
         if len(hits) != 1:
@@ -480,7 +574,7 @@ async def ensure_editor_volume(page, target_vol_name: str) -> tuple[bool, bool]:
                 await modal.locator('button:has-text("取消")').first.click()
             except Exception:
                 pass
-            raise RuntimeError(f"新建分卷「{pure_target}」后未能唯一确认该分卷（命中 {len(hits)} 项）")
+            raise RuntimeError(f"新建/改名分卷「{pure_target}」后未能唯一确认该分卷（命中 {len(hits)} 项）")
 
     idx = hits[0][0]
     item = modal.locator(".editor-volume-list-item-normal").nth(idx)
@@ -544,9 +638,20 @@ async def create_volumes_on_manage_page(
         }
 
     name = to_create[0]
-    logger.info(f"  新建分卷: {name}")
-    await _add_volume_in_modal(page, ".chapter-volume.byte-modal",
-                               ".chapter-volume-footer-add-volume", extract_pure_volume_name(name))
+    pure_name = extract_pure_volume_name(name)
+    default_idx = _find_default_volume_index(existing, name)
+    if default_idx >= 0:
+        logger.info(f"  默认分卷「{existing[default_idx]}」改名为: {pure_name}")
+        row_items = modal.locator(".chapter-volume-list-item-normal")
+        await _rename_volume_in_modal(
+            page, ".chapter-volume.byte-modal", row_items.nth(default_idx), pure_name
+        )
+    else:
+        logger.info(f"  新建分卷: {name}")
+        await _add_volume_in_modal(
+            page, ".chapter-volume.byte-modal",
+            ".chapter-volume-footer-add-volume", pure_name,
+        )
     ok_btn = modal.locator(".chapter-volume-footer-buttons button.byte-btn-primary").first
     if await ok_btn.is_disabled():
         try:
