@@ -76,6 +76,8 @@ NEW_CHAPTER_URL_TPL = BASE_URL + "/main/writer/{book_id}/publish/?enter_from=new
 CHAPTER_MANAGE_URL_TPL = BASE_URL + "/main/writer/chapter-manage/{book_id}"
 
 # 默认配置
+PER_DAY_MIN, PER_DAY_MAX = 1, 20
+
 DEFAULT_CONFIG = {
     "delay_between_chapters": 3,   # 章节之间等待秒数
     "headless": False,             # 是否无头模式
@@ -3959,33 +3961,68 @@ def verify_content_matches_book(items, num2path, *, sample=8):
 
     做法: 取平台上已发布的若干章，跟本地同章号文件的标题比。标题是作者自己
     写的、跨书重合概率极低，比对不上就是拿错目录。平台标题形如
-    「第N章 标题」，本地 parse 出来的是纯标题，所以做包含比较。
+    「第N章 标题」，去掉章号前缀和自动去重后缀后比对，避免短标题误中其他书。
     """
     pub = [x for x in items if x.get("display_status") == DISPLAY_PUBLISHED]
+    return _compare_book_titles(pub, num2path, lambda path: parse_md_file(Path(path))[1], sample)
+
+
+def _title_key(title, number):
+    text = unicodedata.normalize("NFKC", title)
+    return re.sub(r"\s+", "", re.sub(rf"\({number}\)$", "", text)).casefold()
+
+
+def _compare_book_titles(items, local, title_of, sample=8):
     checked = matched = 0
     misses = []
-    for it in sorted(pub, key=lambda x: x.get("pos", x.get("index", 0)),
-                     reverse=True):
+    for it in sorted(items, key=item_position, reverse=True):
         if checked >= sample:
             break
-        n = chapter_title_num(it.get("title"))
-        if n is None or n not in num2path:
+        n = it.get("chapterNum") or chapter_title_num(it.get("title"))
+        if n is None or n not in local:
             continue
         checked += 1
         try:
-            _c, local_title, _b = parse_md_file(Path(num2path[n]))
-        except Exception:
+            local_title = title_of(local[n]).strip()
+        except (OSError, UnicodeError):
             continue
-        if local_title and local_title.strip() and local_title.strip() in it["title"]:
+        platform_title = _strip_chapter_prefix(it.get("title") or "")
+        if local_title and _title_key(local_title, n) == _title_key(platform_title, n):
             matched += 1
         else:
-            misses.append(f"第{n}章 平台「{it['title'][:22]}」≠ 本地「{local_title[:16]}」")
+            misses.append(f"第{n}章 平台「{(it.get('title') or '')[:22]}」≠ 本地「{local_title[:16]}」")
     if checked == 0:
         return True, "无可比对样本（平台已发布章都不在本地），跳过校验"
     if matched * 2 < checked:      # 过半对不上 = 拿错目录
         return False, (f"抽查 {checked} 章仅 {matched} 章标题吻合，"
                        f"本地目录疑似不属于这本书：" + "；".join(misses[:3]))
     return True, f"抽查 {checked} 章，{matched} 章标题吻合"
+
+
+def book_title_warning(items, parsed):
+    """用筛选前的标题比对，只有新章的目录没有交集，不据此误判。"""
+    titles = {}
+    for n, title, _ in parsed:
+        if n is not None and str(n).isdigit():
+            titles.setdefault(int(n), title)
+    ok, detail = _compare_book_titles(items, titles, str)
+    if not ok:
+        return detail + "。请核对作品和章节文件夹。"
+    return ""
+
+
+def require_chapter_dir(raw):
+    # 空串传给 Path 会变成工作目录，其中的 README 等也会被当作章节。
+    if not raw or not str(raw).strip() or not Path(raw).is_dir():
+        raise ValueError("章节文件夹为空或不存在，请重新选择存放章节的文件夹。")
+    return Path(raw).resolve()
+
+
+def daily_batch_size(raw):
+    value = str(raw).strip()
+    if not value.isdecimal() or not PER_DAY_MIN <= int(value) <= PER_DAY_MAX:
+        raise ValueError(f"每日循环每次发布章数须为 {PER_DAY_MIN}–{PER_DAY_MAX} 的整数。")
+    return int(value)
 
 
 # 每日/每月上限的**区分**用：_DAILY_LIMIT_RE 已经把「每月/本月/单月/月度」也收进去
@@ -4580,7 +4617,7 @@ async def publish_scheduled(page, date_str: str, time_str: str, *, use_ai: bool 
         # 也给出真因而非误导性的"等待日期输入框超时"
         raise RuntimeError(
             "未找到定时发布开关（未签约作品后台通常不开放平台定时发布，"
-            "请改用左下角「定时执行」→ 勾选「每日循环」或命令行 local-schedule；"
+            "请选「立即发布」并勾选「每日循环」，或使用命令行 local-schedule；"
             "若已签约则可能为页面结构已变更）"
         )
     # 等待日期输入框出现
@@ -4713,7 +4750,7 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                              schedule=None, is_draft=False, use_ai=False,
                              max_retries=2, delay=3,
                              cancel_check=None, progress_cb=None,
-                             err_tag_fn=None, target_volumes=None):
+                             err_tag_fn=None, target_volumes=None, directory_chapters=None):
     """新建类批次（定时发布 / 立即发布 / 存草稿）的完整执行循环。
 
     这段循环就是当初 748 章漏 151 章的那条路径。它曾在 CLI 和 GUI 各写一份
@@ -4757,9 +4794,10 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
     on_editor = True
     tail_vol = None        # 新章追加到的那一卷（全书最后一卷）；单卷书为 None
     known_vols: list[dict] = []
-    if not is_draft and not sig_urls:
+    inventory = None
+    if not is_draft and (not sig_urls or directory_chapters is not None):
         try:
-            _, _seed, _vols = await fetch_chapter_items(page, book_id)
+            inventory, _seed, _vols = await fetch_chapter_items(page, book_id)
             on_editor = False      # fetch_chapter_items 内部 goto 了 chapter-manage
             known_vols = list(_vols or [])
             if _vols and len(_vols) > 1:
@@ -4774,8 +4812,16 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                 logger.info("  已预取章节列表签名，逐章确认就绪")
         except Exception as e:
             on_editor = False      # 异常也可能发生在导航之后，不能再当停在编辑器
-            logger.warning(
-                f"  预取章节列表签名失败（逐章确认将依赖页面自发请求）: {e}")
+            logger.warning(f"  预取章节列表签名失败: {e}")
+
+    if not is_draft and directory_chapters is not None:
+        warning = (book_title_warning(inventory, directory_chapters) if inventory is not None
+                   else "无法读取平台章节，不能核对目标作品，请刷新后重试。")
+        if warning:
+            detach_sig()
+            logger.error(warning)
+            record_rest_unprocessed(fail_list, parsed, 0, len(parsed), reason=warning)
+            return 0, len(parsed), fail_list
 
     total = len(parsed)
     if err_tag_fn is None:
@@ -5358,6 +5404,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
     if got is None:
         return
     cfg, headless, delay, files, parsed = got
+    directory_chapters = parsed
 
     # 定时发布参数
     schedule_date = getattr(args, "schedule", None)
@@ -5506,7 +5553,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
             schedule=schedule, is_draft=is_draft, use_ai=use_ai,
             max_retries=max_retries, delay=delay,
             err_tag_fn=lambda i: f"{i}_{files[i].stem}",
-            target_volumes=target_volumes)
+            target_volumes=target_volumes, directory_chapters=directory_chapters)
 
         await save_auth(context)
         await close_browser_safely(browser)
@@ -6154,6 +6201,7 @@ async def cmd_edit(directory: Path, book_id: str, args):
     if got is None:
         return
     cfg, headless, delay, files, parsed = got
+    directory_chapters = parsed
     # 与 upload 同一套筛选: --edit 挂在 upload 子命令下，两条路必须都筛，
     # 否则 `--edit --chapters 5-10` 会把平台上每一个匹配章的正文都覆盖掉。
     got = apply_cli_filters(files, parsed, args)
@@ -6211,6 +6259,12 @@ async def cmd_edit(directory: Path, book_id: str, args):
                 logger.info(f"  {title} ({reason})")
 
         logger.info("")
+        warning = book_title_warning(platform_chapters, directory_chapters)
+        if warning:
+            logger.warning(warning)
+            if input("若确实在批量改名，请输入目标作品 ID 继续，否则回车取消：").strip() != str(book_id):
+                await close_browser_safely(browser)
+                return
         confirm = input("确认修改? (y/N): ").strip().lower()
         if confirm != "y":
             logger.info("已取消。")
@@ -6562,7 +6616,7 @@ def main():
 
     # upload
     up = sub.add_parser("upload", help="批量上传 MD 文件到指定作品")
-    up.add_argument("directory", type=Path, help="MD 文件所在目录")
+    up.add_argument("directory", help="MD 文件所在目录")
     up.add_argument("--book-id", required=True, help="目标作品 ID")
     up.add_argument("--publish", action="store_true", help="直接发布 (默认仅存草稿)")
     up.add_argument("--headless", action="store_true", help="无头模式 (不显示浏览器)")
@@ -6706,8 +6760,8 @@ def main():
     ls.add_argument("--book-id", required=True, help="目标作品 ID")
     ls.add_argument("--times", default="08:00,20:00",
                     help="每日触发时间点，多个逗号分隔，如 08:00 或 08:00,20:00")
-    ls.add_argument("--per-run", type=int, default=2,
-                    help="每次到点自动接续发布的章数（默认 2）")
+    ls.add_argument("--per-run", default=DEFAULT_CONFIG["timer_batch_size"],
+                    help=f"每次到点自动接续发布的章数（{PER_DAY_MIN}–{PER_DAY_MAX}）")
     ls.add_argument("--use-ai", action="store_true",
                     help="勾选「稿件使用了 AI 创作」")
     _add_auto_volume_option(ls)
@@ -6720,6 +6774,13 @@ def main():
     ls.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
     args = parser.parse_args()
+    try:
+        if args.command in ("local-schedule", "upload"):
+            args.directory = require_chapter_dir(args.directory)
+        if args.command == "local-schedule":
+            args.per_run = daily_batch_size(args.per_run)
+    except ValueError as exc:
+        parser.error(str(exc))
     setup_logging(LOG_FILE)
 
     if args.command == "login":
@@ -6752,7 +6813,10 @@ def main():
     elif args.command == "delete-chapters":
         asyncio.run(cmd_delete_chapters_cli(args))
     elif args.command == "local-schedule":
-        asyncio.run(cmd_local_schedule_cli(args))
+        try:
+            asyncio.run(cmd_local_schedule_cli(args))
+        except (ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
     else:
         parser.print_help()
 
@@ -6765,7 +6829,7 @@ async def cmd_local_schedule_cli(args):
     headless = args.headless or cfg.get("headless", False)
     delay = args.delay if args.delay is not None else cfg.get("delay_between_chapters", 3)
     await run_local_schedule_loop(
-        Path(args.directory),
+        args.directory,
         args.book_id,
         args.times,
         args.per_run,
@@ -6822,6 +6886,9 @@ async def cmd_delete_chapters_cli(args):
         logger.info(f"  - {ch['title']}（卷: {ch['volume_name'] or '默认'}）")
     if len(matched) > 15:
         logger.info(f"  … 共 {len(matched)} 章（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
+    if res.get("preflight_error"):
+        logger.error(res["preflight_error"])
+        raise SystemExit(1)
     if not args.run:
         logger.info("当前为预览模式，未删除任何章节。加 --run 参数可真正执行删除（不可恢复）。")
     else:
@@ -6831,6 +6898,8 @@ async def cmd_delete_chapters_cli(args):
             logger.error(f"  ✗ {ch['title']}: {err}")
         for ch in res["unconfirmed"]:
             logger.warning(f"  ? 未确认是否删除: {ch['title']} (item_id={ch.get('item_id')})")
+        if res.get("stop_reason") or res["unconfirmed"] or res["failed"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

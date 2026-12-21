@@ -901,7 +901,7 @@ async def _await_delete_confirmation(page, confirm_modal, *, timeout_s: float = 
 
         # 再等待已在途的响应 body 抓取收尾
         if grab_tasks:
-            await asyncio.gather(*grab_tasks, return_exceptions=True)
+            await asyncio.wait(grab_tasks, timeout=max(0, deadline - time.monotonic()))
 
         if verdict.get("state") == "fail":
             return "fail", verdict["detail"]
@@ -910,7 +910,7 @@ async def _await_delete_confirmation(page, confirm_modal, *, timeout_s: float = 
 
         if modal_closed_at is not None:
             return "unconfirmed", "弹窗已关闭但未收到明确的删除接口成功响应（待批末对账核实）"
-        return "fail", "点击确认删除后超时未收到平台响应"
+        return "unconfirmed", "点击确认删除后超时未收到平台响应"
     finally:
         try:
             page.remove_listener("response", _on_response)
@@ -925,11 +925,9 @@ async def _find_and_delete_row_in_current_volume(
     page,
     target_item_id: str,
     target_title: str,
+    *, preview_only=False,
 ) -> tuple[str, str]:
-    """在当前分卷的章节管理表格中按 (item_id, 完整标题) 严格查找目标行并执行删除。
-
-    返回 (state, detail)，state 为 'ok' / 'fail' / 'unconfirmed'。
-    """
+    """按 ID 和完整标题定位目标行，预检只确认按钮可用，执行时才点击。"""
     await _goto_manage_page_num(page, 1)
 
     for _page_idx in range(1, 81):
@@ -969,8 +967,13 @@ async def _find_and_delete_row_in_current_volume(
                     or (await cell.inner_text()).strip() != target_title):
                 raise DeleteTargetDriftError(f"「{target_title}」所在行已变化，请重新预览")
             del_icon = await row.query_selector(".auto-editor-chapter-delete, .icon-delete, .tomato-delete")
-            if not del_icon:
-                return "fail", "该章节行未找到删除按钮（平台可能禁止删除）"
+            if (not del_icon or not await del_icon.is_visible() or not await del_icon.is_enabled()
+                    or await del_icon.get_attribute("aria-disabled") == "true"
+                    or "disabled" in (await del_icon.get_attribute("class") or "").lower()):
+                return "blocked", f"「{target_title}」没有可用的删除按钮，请到作家后台核对权限和章节状态。"
+            if preview_only:
+                # 预检到这里为止，连删除确认弹窗也不打开。
+                return "ready", ""
 
             await del_icon.click()
             confirm_modal = page.locator(".arco-modal.global-confirm-modal, .arco-modal").filter(
@@ -1017,7 +1020,7 @@ async def delete_chapters_on_manage_page(
     - 传入 confirmed_items / confirmed_volume_id 时，执行前复核平台清单，漂移即抛 DeleteTargetDriftError；
     - 表格定位严格核验 (item_id, 完整标题)，绝不凭章号模糊命中；
     - 单章删除校验平台删除接口业务 code==0，批末重新拉取列表按 item_id 对账；
-    - 连续失败 3 次自动熔断，支持 cancel_check 随时停止。
+    - 权限不足或结果不明时立即停止，连续 3 次明确失败也停止。
     """
     from fanqie_upload import (
         CHAPTER_MANAGE_URL_TPL,
@@ -1075,7 +1078,23 @@ async def delete_chapters_on_manage_page(
     matched.sort(key=lambda x: x["chapter_num"], reverse=True)
 
     if dry_run:
+        error = None
+        if matched:
+            first = matched[0]
+            try:
+                if not first["item_id"] or not first["volume_id"]:
+                    error = "首章缺少章节或分卷 ID，请刷新后重新预览。"
+                elif len(vols or []) > 1 and not await select_volume(page, first["volume_name"]):
+                    error = "无法切到目标分卷，请刷新后重新预览。"
+                else:
+                    state, detail = await _find_and_delete_row_in_current_volume(
+                        page, first["item_id"], first["title"], preview_only=True)
+                    if state != "ready":
+                        error = detail
+            except Exception as exc:
+                error = f"未能核实首章删除按钮，请刷新后重试（{exc}）"
         return {
+            "preflight_error": error,
             "total_fetched": len(items),
             "seen_volumes": seen_vols,
             "target_volume_id": target_vol_id,
@@ -1163,12 +1182,17 @@ async def delete_chapters_on_manage_page(
                 logger.info(f"  ✓ 接口确认已删除: {title}")
             elif state == "unconfirmed":
                 attempted_unconfirmed.append(ch)
-                consec_fail = 0
-                logger.warning(f"  ? 暂未收到接口确认（待批末对账）: {title} -> {msg}")
+                # 断网时弹窗照样关闭。结果不明就停止派发，先核实已经提交的请求。
+                stop_reason = f"「{title}」未收到明确的删除结果，已停止后续删除并转入对账。"
+                logger.warning(f"{stop_reason}（{msg}）")
+                break
             else:
                 failed.append((ch, msg))
                 consec_fail += 1
                 logger.error(f"  ✗ 删除失败: {title} -> {msg}")
+                if state == "blocked":
+                    stop_reason = msg
+                    break
                 if consec_fail >= failure_limit:
                     stop_reason = f"连续失败 {failure_limit} 次，自动熔断停止。"
                     logger.error(stop_reason)
@@ -1516,7 +1540,7 @@ async def run_local_schedule_once(
     """执行一轮「未签约作品本地定时发布」：先查平台缺口与本地连续性，再发布后续 batch_size 章。"""
     from playwright.async_api import async_playwright
     from fanqie_upload import (
-        NEW_CHAPTER_URL_TPL,
+        NEW_CHAPTER_URL_TPL, book_title_warning, daily_batch_size, require_chapter_dir,
         close_browser_safely,
         create_context,
         deduplicate_titles,
@@ -1528,9 +1552,13 @@ async def run_local_schedule_once(
         wait_for_editor_ready,
     )
 
-    directory = Path(directory)
+    directory = require_chapter_dir(directory)
+    batch_size = daily_batch_size(batch_size)
     raw_files = get_md_files(directory)
+    if not raw_files:
+        raise ValueError("章节文件夹中没有可读取的章节，请重新选择目录。")
     files, parsed = parse_md_files(raw_files)
+    directory_chapters = parsed
     kept_set = set(files)
     skipped_files = [f for f in raw_files if f not in kept_set]
     if auto_unique:
@@ -1542,6 +1570,9 @@ async def run_local_schedule_once(
         try:
             items, _seed, _vols = await fetch_chapter_items(page, book_id)
             _require_full_inventory(items, _vols)
+            warning = book_title_warning(items, directory_chapters)
+            if warning:
+                raise ValueError(warning)
             max_num, plat_issues = check_platform_continuity(items)
             if plat_issues:
                 raise RuntimeError(
@@ -1616,8 +1647,10 @@ async def run_local_schedule_loop(
     dry_run: bool = False,
 ) -> None:
     """CLI 本地循环定时发布守护进程：按 times_str 每日自动接续立即发布 batch_size 章。"""
-    from fanqie_upload import log_fail_list
+    from fanqie_upload import log_fail_list, daily_batch_size, require_chapter_dir
 
+    batch_size = daily_batch_size(batch_size)
+    directory = require_chapter_dir(directory)
     if dry_run or once:
         next_dt = compute_next_daily_run(times_str)
         logger.info(f"[本地定时] 下一次计划触发时间: {next_dt:%Y-%m-%d %H:%M}")

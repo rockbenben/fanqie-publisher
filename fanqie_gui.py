@@ -19,13 +19,14 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 from datetime import datetime, timedelta
 from pathlib import Path
 
 try:
     from fanqie_upload import (
-        load_config, DEFAULT_CONFIG,
+        load_config, DEFAULT_CONFIG, PER_DAY_MIN, PER_DAY_MAX, daily_batch_size,
+        require_chapter_dir, book_title_warning,
         parse_md_files, get_md_files, strip_md_formatting,
         deduplicate_titles, compute_schedule, validate_times,
         parse_chapter_spec, filter_by_chapter_spec, parse_time_spec,
@@ -184,11 +185,6 @@ MODE_SPEC = {
 }
 # 只要名字的那几处用这个（值就是 MODE_SPEC 的第一项）
 MODE_LABELS = {k: v[0] for k, v in MODE_SPEC.items()}
-# 「每天章数」的取值范围。三个地方都要用这一个：界面的微调框、启动时对
-# 存盘值的兜底、预览里的报错文案。写死三遍的话，只改一处就会出现
-# 「框里能填 99、启动又被悄悄改回 2」这种对不上的情况。
-PER_DAY_MIN = 1
-PER_DAY_MAX = 20
 PICK_DIR_MSG = "点「选择文件夹」指定存放章节的目录，每个 .md / .txt 文件就是一章。"
 BOOK_EMPTY_HINT = "还没有作品 · 先去番茄建一本书"
 SECTION_HELP = {
@@ -208,13 +204,13 @@ SECTION_HELP = {
                 "· 修改内容：用本地文件替换平台上已有章节的正文\n"
                 "· 修改排期：只改已有章节的发布时间，不动正文\n"
                 "所有模式都能「按章节号筛选」，只操作指定范围（如 1,3,5-10）的章节。\n"
-                "未签约作品若后台无「定时发布」开关，请改用左下角「定时执行」→ 勾选「每日循环」。\n"
+                "未签约作品若后台无「定时发布」开关，请选「立即发布」，再到左下角「定时执行」勾选「每日循环」。\n"
                 "定时发布还可勾「接着上次往后排」：不用自己填起始日期、也不用挑哪几章——"
                 "工具去平台看已经排到哪一刻，先填满那天剩下的时间点再逐日往后排，且只发平台上还没有的章。"
                 "旁边「排到 N 天后」留空就全排上去，填 N 则只排到那天为止。",
     "定时执行": "本机定时触发（期间程序与电脑需保持运行）：\n"
                 "· 不勾「每日循环」：到设定时刻自动执行一次当前所选操作；\n"
-                "· 勾「每日循环」（专为未签约/无平台定时开关作品设计）：到点自动查平台末章，"
+                "· 选择「立即发布」并勾「每日循环」：到点自动查平台末章，"
                 "走立即发布续发指定章数（含自动建卷/切卷与缺口防呆），发完自动预约明天同一时刻。",
 }
 
@@ -532,6 +528,7 @@ class FanqieGUI:
         self._login_in_progress = False  # 防止并发登录
         # --- 定时执行 ---
         self.timer_enabled = False        # 定时是否启动
+        self._confirmed_daily = None
         self._timer_target = None         # datetime: 目标执行时刻
         self._timer_after_id = None       # 轮询 after id
         self._timer_waiting_busy = False  # 已到点但有任务在运行，等待空闲
@@ -958,15 +955,11 @@ class FanqieGUI:
         row1 = ttk.Frame(frm_dir)
         row1.pack(fill="x", pady=(6, 0))
         self.dir_var = tk.StringVar()
-        # 优先使用 config 中保存的路径，否则使用默认 chapters/
-        DEFAULT_CHAPTERS_DIR.mkdir(exist_ok=True)
-        saved_dir = self._cfg.get("chapters_dir", "")
-        if saved_dir and Path(saved_dir).is_dir():
-            self.dir_var.set(saved_dir)
-        else:
-            self.dir_var.set(str(DEFAULT_CHAPTERS_DIR))
-            if saved_dir:  # 保存的路径已失效，更新内存配置
-                self._cfg["chapters_dir"] = str(DEFAULT_CHAPTERS_DIR)
+        # 已保存的路径失效时保留原值，让扫描提示重新选择。只有首次启动
+        # 才使用默认目录，否则另一部作品的旧稿会被当成当前作品的章节。
+        if "chapters_dir" not in self._cfg:
+            DEFAULT_CHAPTERS_DIR.mkdir(exist_ok=True)
+        self.dir_var.set(self._cfg.get("chapters_dir", str(DEFAULT_CHAPTERS_DIR)) or "")
         # 图标按钮先靠右占位，路径框再填充中间——否则长路径会把按钮挤出卡片
         btn_opendir = ttk.Button(
             row1, text="📂", width=2, style="EmojiIcon.TButton",
@@ -1279,38 +1272,34 @@ class FanqieGUI:
             row_timer, textvariable=self.timer_time_var, width=16)
         self.ent_timer.pack(side="left", padx=(6, 8))
         self.btn_timer = ttk.Button(
-            row_timer, text="启动定时", command=self._toggle_timer)
+            row_timer, text="启动定时", width=10, command=self._toggle_timer)
         self.btn_timer.pack(side="left", padx=(0, 8))
+        # 2026-12-21 实测 1000px 窗口只有 458px 可用，时间与循环参数同排需要
+        # 699px。循环参数另起一行，倒计时期间用同一位置显示已确认的操作。
+        daily_row = self._daily_row = ttk.Frame(frm_timer)
+        daily_row.pack(fill="x", pady=(3, 0))
         # 每日循环（未签约作品本地定时发布）：到点自动查平台末章，立即发布后续 N 章并约好明天同一时刻
         self.timer_daily_var = tk.BooleanVar(
             value=bool(self._cfg.get("timer_daily_loop", False)))
         self.chk_timer_daily = ttk.Checkbutton(
-            row_timer, text="每日循环", variable=self.timer_daily_var)
+            daily_row, text="每日循环", variable=self.timer_daily_var)
         self.chk_timer_daily.pack(side="left", padx=(0, 4))
         self._attach_tooltip(
             self.chk_timer_daily,
-            "专为未签约（无平台定时发布开关）作品设计：\n"
+            "请先选「立即发布」，启动时确认作品、目录和每次章数。\n"
             "到点自动查平台当前末章，往后立即发布 N 章（支持自动建卷/切卷），\n"
             "发完后自动把下一次执行时间推进到明天同一时刻，持续日更。")
         self.timer_daily_var.trace_add("write", lambda *_: self._schedule_config_save())
-        ttk.Label(row_timer, text="每次").pack(side="left")
+        ttk.Label(daily_row, text="每次").pack(side="left")
         self.timer_batch_var = tk.StringVar(
-            value=str(max(1, min(20, int(self._cfg.get("timer_batch_size", 2) or 2)))))
+            value=str(self._cfg.get("timer_batch_size", DEFAULT_CONFIG["timer_batch_size"])))
         self.spn_timer_batch = ttk.Spinbox(
-            row_timer, from_=1, to=20, width=3, textvariable=self.timer_batch_var)
+            daily_row, from_=PER_DAY_MIN, to=PER_DAY_MAX, width=3, textvariable=self.timer_batch_var)
         self.spn_timer_batch.pack(side="left", padx=2)
         self.timer_batch_var.trace_add("write", lambda *_: self._schedule_config_save())
-        ttk.Label(row_timer, text="章").pack(side="left")
-        # 状态与说明同挂第二行：窄窗口下第一行放不下「输入框+按钮+状态」，
-        # 状态会被裁成半截（此前 1060px 宽时只剩「定」字）。
-        row_timer2 = ttk.Frame(frm_timer)
-        row_timer2.pack(fill="x", pady=(3, 0))
-        self.lbl_timer_status = ttk.Label(
-            row_timer2, text="未启动", foreground=CLR_INK_SOFT)
-        self.lbl_timer_status.pack(side="left")
-        ttk.Label(row_timer2, style="Cap.TLabel",
-                  text="· 勾「每日循环」可替未签约作品持续日更").pack(
-                      side="left", padx=(6, 0))
+        ttk.Label(daily_row, text="章").pack(side="left")
+        ttk.Label(daily_row, style="Cap.TLabel", text="须选「立即发布」").pack(side="left", padx=(6, 0))
+        self.lbl_timer_status = ttk.Label(frm_timer, text="", foreground=CLR_INK_SOFT)
 
         # --- 5. 章节预览 / 运行日志（选项卡） ---
         self._nb = ttk.Notebook(self.root)
@@ -1342,8 +1331,7 @@ class FanqieGUI:
         self._on_mode_change()
 
         # 启动时自动加载预览
-        if self.dir_var.get():
-            self.root.after(100, self._reload_chapters)
+        self.root.after(100, self._reload_chapters)
 
     def _build_guidance_bar(self):
         """顶部新手引导：步骤轨 + 下一步提示 + 一颗可点的「下一步」按钮，可收起且记住。"""
@@ -2193,7 +2181,7 @@ class FanqieGUI:
             self._cfg["timer_daily_loop"] = self.timer_daily_var.get()
         if hasattr(self, "timer_batch_var"):
             try:
-                self._cfg["timer_batch_size"] = max(1, min(20, int(self.timer_batch_var.get().strip())))
+                self._cfg["timer_batch_size"] = daily_batch_size(self.timer_batch_var.get())
             except (ValueError, TypeError):
                 pass
         if hasattr(self, "days_ahead_var"):
@@ -3435,6 +3423,7 @@ class FanqieGUI:
         预览文字由调用方自己更新（本函数不碰它）。
         """
         self.files, self.parsed_chapters, self._word_counts = [], [], []
+        self._matched_edit = []
         self._show_progress_total(0)
 
     def _reload_chapters(self):
@@ -3442,8 +3431,9 @@ class FanqieGUI:
         self._all_files = []
         self._all_parsed = []
         dir_path = self.dir_var.get()
-        if not dir_path:
+        if not dir_path.strip():
             self._clear_scan_result()
+            self._set_preview(PICK_DIR_MSG)
             return
         p = Path(dir_path)
         if not p.is_dir():
@@ -4141,6 +4131,16 @@ class FanqieGUI:
         else:
             self._start_timer()
 
+    def _daily_settings(self):
+        if self.mode_var.get() != "publish":
+            raise ValueError("每日循环会立即发布正文，请先选「立即发布」，或取消勾选「每日循环」。")
+        idx = self.cmb_book.current()
+        if not AUTH_FILE.exists() or not 0 <= idx < len(self.books):
+            raise ValueError("请先登录并选择作品。")
+        return (self.books[idx]["bookId"], require_chapter_dir(self.dir_var.get().strip()),
+                daily_batch_size(self.timer_batch_var.get()), self._gui_state.get("current_account"),
+                self.auto_vol_var.get(), self.use_ai_var.get())
+
     def _start_timer(self):
         target = self._parse_timer_input(self.timer_time_var.get())
         if target is None:
@@ -4158,7 +4158,25 @@ class FanqieGUI:
                 pass
             self._timer_after_id = None
         # 无人值守前置检查：常见疏漏（未登录/未选作品/未选章节）提前提醒
-        issues = self._timer_preflight_issues()
+        daily = None
+        if self.timer_daily_var.get():
+            try:
+                daily = self._daily_settings()
+            except ValueError as exc:
+                messagebox.showwarning("无法启动每日循环", str(exc))
+                return
+            name = self.books[self.cmb_book.current()]["name"]
+            book_id, directory, batch_size, _, auto_vol, use_ai = daily
+            if not messagebox.askyesno(
+                    "确认每日立即发布",
+                    f"作品《{name}》（ID {book_id}）\n章节目录：{directory}\n"
+                    f"从 {target:%Y-%m-%d %H:%M} 开始，每天立即发布最多 {batch_size} 章。\n"
+                    f"自动建卷/切卷：{'开' if auto_vol else '关'}，稿件使用了 AI 创作：{'是' if use_ai else '否'}。\n"
+                    "将按平台末章接续，忽略界面的章节和日期筛选。确定启动吗？", default="no"):
+                return
+        elif self.mode_var.get() != "reschedule" and not self._valid_chapter_dir():
+            return
+        issues = [] if daily else self._timer_preflight_issues()
         if issues:
             if not messagebox.askyesno(
                     "启动定时确认",
@@ -4166,6 +4184,7 @@ class FanqieGUI:
                     + "\n  · ".join(issues)
                     + "\n\n请在执行时间前处理。仍要启动定时吗？"):
                 return
+        self._confirmed_daily = daily
         self._arm_timer(target)
         logger.info(
             f"[定时] 已启动，将于 {target:%Y-%m-%d %H:%M} 自动执行"
@@ -4177,12 +4196,16 @@ class FanqieGUI:
         self._timer_target = target
         self.timer_enabled = True
         self._timer_prerefresh_done = False
+        self._daily_row.pack_forget()
+        self.lbl_timer_status.pack(fill="x", pady=(3, 0))
         self.btn_timer.configure(text="取消定时")
         self.ent_timer.configure(state="disabled")
         self._save_config()
 
     def _stop_timer(self, triggered=False):
         self.timer_enabled = False
+        if not triggered:
+            self._confirmed_daily = None
         self._timer_waiting_busy = False
         self._timer_prerefresh_done = False
         if self._timer_after_id is not None:
@@ -4191,12 +4214,13 @@ class FanqieGUI:
             except Exception:
                 pass
             self._timer_after_id = None
+        self._daily_row.pack(fill="x", pady=(3, 0), before=self.lbl_timer_status)
         self.btn_timer.configure(text="启动定时")
         self.ent_timer.configure(state="normal")
         if triggered:
             self.lbl_timer_status.configure(text="✅ 已触发执行", foreground="green")
         else:
-            self.lbl_timer_status.configure(text="未启动", foreground=CLR_INK_SOFT)
+            self.lbl_timer_status.pack_forget()
 
     def _timer_tick(self):
         if self._closing:
@@ -4242,13 +4266,9 @@ class FanqieGUI:
         # 但要说清「到点跑的是哪个操作」：定时是无人值守跑的，确认框在那条路上
         # 自动放行，而操作模式随时可以在右边一格单选里改掉 —— 只报倒计时，用户
         # 无从知道armed 的到底是「定时发布 12 章」还是「修改内容 5291 章」。
-        # 每秒刷新一次，所以改完模式这行立刻跟着变。
-        if getattr(self, "timer_daily_var", None) and self.timer_daily_var.get():
-            try:
-                _bs = max(1, min(20, int(self.timer_batch_var.get().strip())))
-            except (ValueError, TypeError):
-                _bs = 2
-            what = f"每日循环（续发 {_bs} 章）"
+        # 一次性任务实时显示模式；每日循环显示启动时确认的章数，到点复核设置。
+        if self._confirmed_daily:
+            what = f"每日立即发布 {self._confirmed_daily[2]} 章"
         else:
             what = MODE_LABELS.get(self.mode_var.get(), "")
         prefix = "🔄 已刷新目录 ｜ " if self._timer_prerefresh_done else ""
@@ -4263,7 +4283,12 @@ class FanqieGUI:
             # 正常路径下 _timer_tick 已拦截忙碌情况；此处为防御性兜底。
             logger.info("[定时] 触发时已有任务在运行，本次跳过。")
             return
-        if getattr(self, "timer_daily_var", None) and self.timer_daily_var.get():
+        # 不能让一次性任务在倒计时期间变成未经确认的循环发布，反之亦然。
+        if self.timer_daily_var.get() != bool(self._confirmed_daily):
+            self._confirmed_daily = None
+            self.lbl_timer_status.configure(text="循环设置已变化，请重新启动定时", foreground="red")
+            return
+        if self._confirmed_daily:
             self._trigger_daily_loop_run()
             return
         # 先装好日志面板 handler，确保无人值守时的诊断信息（含校验失败原因）可见。
@@ -4290,24 +4315,17 @@ class FanqieGUI:
         from fanqie_ext import run_local_schedule_once
 
         anchor = self._timer_target or datetime.now()
-        idx = self.cmb_book.current()
-        if not AUTH_FILE.exists() or idx < 0 or idx >= len(self.books):
-            logger.warning("[每日循环] 未登录或未选择作品，循环已停止。")
-            self.lbl_timer_status.configure(text="⚠️ 未登录或未选作品", foreground="red")
-            return
-        cdir = Path(self.dir_var.get().strip())
-        if not cdir.is_dir():
-            logger.warning("[每日循环] 章节文件夹无效，循环已停止。")
-            self.lbl_timer_status.configure(text="⚠️ 章节目录无效", foreground="red")
-            return
         try:
-            batch_size = max(1, min(20, int(self.timer_batch_var.get().strip())))
-        except (ValueError, TypeError):
-            batch_size = 2
-
-        book_id = self.books[idx]["bookId"]
-        use_ai = self.use_ai_var.get()
-        auto_vol = bool(getattr(self, "auto_vol_var", None) and self.auto_vol_var.get())
+            settings = self._daily_settings()
+            if settings != self._confirmed_daily:
+                raise ValueError("发布设置已变化，请重新确认每日循环。")
+        except ValueError as exc:
+            self._confirmed_daily = None
+            logger.warning(f"[每日循环] {exc}")
+            self.lbl_timer_status.configure(text=f"循环已停 · {exc}", foreground="red")
+            return
+        self._confirmed_daily = None
+        book_id, cdir, batch_size, _, auto_vol, use_ai = settings
         auto_uniq = self.unique_var.get()
         hl = self.headless_var.get()
         delay = self._cfg.get("delay_between_chapters", 3)
@@ -4365,6 +4383,7 @@ class FanqieGUI:
             while next_dt <= datetime.now():
                 next_dt += timedelta(days=1)
             self.timer_time_var.set(next_dt.strftime("%Y-%m-%d %H:%M"))
+            self._confirmed_daily = settings
             self._arm_timer(next_dt)
             logger.info(
                 f"[每日循环] 本轮成功 {ok_cnt} 章（剩余 {rem} 章），"
@@ -4377,6 +4396,14 @@ class FanqieGUI:
     # -----------------------------------------------------------------------
     # 上传
     # -----------------------------------------------------------------------
+    def _valid_chapter_dir(self):
+        try:
+            require_chapter_dir(self.dir_var.get().strip())
+        except ValueError as exc:
+            self._notify("warning", "请选择章节文件夹", str(exc))
+            return False
+        return True
+
     def _on_upload(self):
         if self.uploading:
             # 正在上传中 -> 请求取消
@@ -4405,6 +4432,8 @@ class FanqieGUI:
             self._on_upload_reschedule(book_id, book_name)
             return
 
+        if not self._valid_chapter_dir():
+            return
         if not self.files or not self.parsed_chapters:
             self._notify("warning", "未选择章节文件夹", PICK_DIR_MSG)
             return
@@ -4536,6 +4565,7 @@ class FanqieGUI:
         if not self._ask_yes_no("确认上传", msg):
             return
 
+        directory_chapters = list(self._all_parsed or self.parsed_chapters)
         # 与已确认的文件列表一起固定分卷，后台线程不再读可能已变化的 Tk 控件。
         target_volumes = None
         if self.auto_vol_var.get():
@@ -4580,7 +4610,7 @@ class FanqieGUI:
                         progress_cb=lambda done, tot: self._after(
                             0, self._update_progress, done, tot),
                         err_tag_fn=lambda i: f"gui_{i}",
-                        target_volumes=target_volumes)
+                        target_volumes=target_volumes, directory_chapters=directory_chapters)
 
                     await save_auth(context)
                     await close_browser_safely(browser)
@@ -4673,6 +4703,17 @@ class FanqieGUI:
             return
 
         matched = self._matched_edit
+        cached = self._platform_chapters_cache.get(self._chapter_cache_key(book_id))
+        warning = book_title_warning(cached or [m[1] for m in matched], self._all_parsed or self.parsed_chapters)
+        if warning:
+            if self._auto_run:
+                self._notify("warning", "修改已停止", warning)
+                return
+            entered = simpledialog.askstring(
+                "核实目标作品", f"{warning}\n若确实在批量改名，请输入《{book_name}》的作品 ID {book_id} 继续。",
+                parent=self.root)
+            if (entered or "").strip() != str(book_id):
+                return
         count = len(matched)
 
         nums = sorted(m[2] for m in matched if isinstance(m[2], int))
@@ -5239,6 +5280,8 @@ class FanqieGUI:
         tool = self._load_tool("clean_drafts")
         hl = self.headless_var.get()
         cdir = self._chapters_dir_for_tools()
+        if not cdir:
+            return
 
         async def survey():
             async with async_playwright() as p:
@@ -5306,8 +5349,8 @@ class FanqieGUI:
             return
         from fanqie_ext import infer_volume_names_from_dir, run_create_volumes_session
 
-        cdir = self._chapters_dir_for_tools()
-        default_vols = infer_volume_names_from_dir(cdir) if cdir else []
+        cdir = self.dir_var.get().strip()
+        default_vols = infer_volume_names_from_dir(Path(cdir)) if cdir and Path(cdir).is_dir() else []
 
         dlg = tk.Toplevel(self.root)
         dlg.title("自动新建分卷")
@@ -5507,6 +5550,11 @@ class FanqieGUI:
                     self._notify("info", "未匹配到章节", detail)
                     return
 
+                if res.get("preflight_error"):
+                    self._set_preview(f"匹配到 {len(matched)} 章，预检未通过。\n" + res["preflight_error"])
+                    self._notify("warning", "无法确认删除权限", res["preflight_error"])
+                    return
+
                 preview_lines = [
                     f"批量删章预览（共 {len(matched)} 章，按倒序删除）",
                     "=" * 60,
@@ -5528,6 +5576,7 @@ class FanqieGUI:
                 )
                 confirm_msg = (
                     f"即将按倒序删除以下 {len(confirmed_items)} 个章节：\n"
+                    "已检查首章删除按钮，其余章节将逐章核实。\n"
                     f"{vol_tip}"
                     f"范围：第 {confirmed_items[-1]['chapter_num']} 章 ～ 第 {confirmed_items[0]['chapter_num']} 章\n"
                     f"首条：{confirmed_items[0]['title']}\n"
@@ -5811,12 +5860,7 @@ class FanqieGUI:
         就点「章节重排…」，子进程拿到的还是上一本书的目录——remap --run 会拿
         错书的文件改写待发布章节。归属校验只是抽样启发式，拦不住所有情况。
         """
-        try:
-            d = (self.dir_var.get() or "").strip()
-        except Exception:
-            d = ""
-        fallback = (self._cfg.get("chapters_dir") or "").strip()
-        return d or fallback or str(SCRIPT_DIR / "chapters")
+        return self.dir_var.get().strip() if self._valid_chapter_dir() else None
 
     @staticmethod
     def _exec_summary(out, desc):
@@ -5866,8 +5910,11 @@ class FanqieGUI:
         # -u：子进程的输出必须实时到。管道下 Python 默认按块缓冲，不加 -u
         # 的话进度会攒在缓冲区里一次性吐出来，界面看着还是「没动」——
         # 那正是这次要解决的事。
+        cdir = self._chapters_dir_for_tools()
+        if not cdir:
+            return
         base = [sys.executable, "-u", str(script), "--book-id", book_id,
-                "--content-dir", self._chapters_dir_for_tools()]
+                "--content-dir", cdir]
         if self.headless_var.get():
             base.append("--headless")
         # remap 重新提交正文走的是和上传/修改同一条发布流程，

@@ -110,12 +110,15 @@ def test_issue1_unique_volume_resolution() -> None:
     async def _fake_fetch(_page, _book_id):
         return fake_items, "seed", vols
 
-    with mock.patch.object(fu, "fetch_chapter_items", side_effect=_fake_fetch):
+    with mock.patch.object(fu, "fetch_chapter_items", side_effect=_fake_fetch), \
+            mock.patch.object(fu, "select_volume", return_value=True), \
+            mock.patch.object(fe, "_find_and_delete_row_in_current_volume", return_value=("ready", "")):
         res = asyncio.run(
             fe.delete_chapters_on_manage_page(
                 None, "book1", "10", volume_name="归途", dry_run=True
             )
         )
+    check("限定分卷首章预检通过", not res["preflight_error"])
     matched_ids = [c["item_id"] for c in res["matched"]]
     check(
         "限定分卷「归途」只选中 v1 的 id10（排除归途续篇与缺卷信息章）",
