@@ -89,7 +89,7 @@ DEFAULT_CONFIG = {
     "resched_filter_on": False,    # GUI 按章节号筛选 开关
     "resched_filter_op": "≥",      # GUI 章节号筛选运算符 (≤/≥)
     "resched_filter_num": "1",     # GUI 章节号筛选阈值/区间表达式
-    "auto_volume": True,           # 按子文件夹自动新建/切换分卷
+    "auto_volume": False,           # 按子文件夹自动新建/切换分卷
     "timer_daily_loop": False,     # 定时执行是否每日循环（未签约作品本地定时发布）
     "timer_batch_size": 2,         # 每日循环每次自动接续发布的章数
 }
@@ -4777,17 +4777,6 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             logger.warning(
                 f"  预取章节列表签名失败（逐章确认将依赖页面自发请求）: {e}")
 
-    def _lookup_vol_id(tvol: str | None) -> str | None:
-        if not tvol or not known_vols:
-            return tail_vol
-        try:
-            from fanqie_ext import volume_names_match
-            for _v in known_vols:
-                if volume_names_match(_v.get("volume_name") or "", tvol):
-                    return _v.get("volume_id")
-        except Exception:
-            pass
-        return tail_vol
     total = len(parsed)
     if err_tag_fn is None:
         err_tag_fn = str
@@ -4876,28 +4865,30 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                     cnum_int = int(chapter_num)
                 except (TypeError, ValueError):
                     cnum_int = None
-            confirm_vol_id = _lookup_vol_id(tvol)
+            confirm_vol_id = tail_vol
             if cnum_int is not None and tvol:
-                # 若本章切到了此前缓存里没有的新分卷，刷新一次分卷列表以拿新 volume_id
+                # 新建卷可能不在预取列表里。刷新后仍无法唯一定位时，不能改查尾卷。
+                from fanqie_ext import resolve_unique_volume
                 try:
-                    from fanqie_ext import volume_names_match
-                    matched_known = any(
-                        volume_names_match(_v.get("volume_name") or "", tvol)
-                        for _v in known_vols
-                    )
-                except Exception:
-                    matched_known = True
-                if not matched_known:
                     try:
-                        _, _seed2, _vols2 = await fetch_chapter_items(page, book_id)
-                        known_vols = list(_vols2 or [])
-                        if _vols2:
-                            tail_vol = _vols2[-1].get("volume_id")
-                        if _seed2:
-                            sig_urls.append(_seed2)
-                        confirm_vol_id = _lookup_vol_id(tvol)
-                    except Exception as _ve:
-                        logger.warning(f"  刷新新分卷列表失败: {_ve}")
+                        target = resolve_unique_volume(known_vols, tvol)
+                    except ValueError:
+                        _, seed, volumes = await fetch_chapter_items(page, book_id)
+                        known_vols = list(volumes or [])
+                        if seed:
+                            sig_urls.append(seed)
+                        if known_vols:
+                            tail_vol = known_vols[-1].get("volume_id")
+                        target = resolve_unique_volume(known_vols, tvol)
+                    confirm_vol_id = target["volume_id"]
+                except Exception as exc:
+                    reason = f"已提交，无法确认分卷「{tvol}」，请先到后台核对再续发：{exc}"
+                    logger.error(f"  {num_str}{title} {reason}")
+                    fail_list.append((f"{num_str}{title}", reason))
+                    failed += 1 + record_rest_unprocessed(
+                        fail_list, parsed, i + 1, total, reason="前方中止，未处理")
+                    _progress(total, total)
+                    break
             if cnum_int is not None and not await confirm_chapter_on_platform(
                     page, sig_urls, cnum_int, volume_id=confirm_vol_id):
                 logger.error(
@@ -5505,7 +5496,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         max_retries = cfg.get("max_retries", 2)
         is_draft = not publish and not schedule
         target_volumes = None
-        if not getattr(args, "no_auto_volume", False) and cfg.get("auto_volume", True):
+        if _auto_volume_enabled(args, cfg):
             from fanqie_ext import build_target_volumes_for_files
             target_volumes = build_target_volumes_for_files(files, directory)
         # 批次循环与收尾对账都在共用执行器里（CLI/GUI 同一份实现）；
@@ -6524,6 +6515,20 @@ def add_common_tool_args(ap):
     ap.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
 
+def _add_auto_volume_option(parser):
+    parser.add_argument(
+        "--auto-volume", action=argparse.BooleanOptionalAction,
+        help="按子文件夹自动建卷/切卷（默认关闭，未指定时沿用配置）",
+    )
+
+
+def _auto_volume_enabled(args, cfg):
+    override = getattr(args, "auto_volume", None)
+    if override is not None:
+        return override
+    return cfg.get("auto_volume", DEFAULT_CONFIG["auto_volume"]) is True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="番茄作家 MD 批量上传工具",
@@ -6605,10 +6610,7 @@ def main():
         "--unique-titles", action="store_true",
         help="自动给重复标题追加章节号后缀 (如 '选择' -> '选择（39）')",
     )
-    up.add_argument(
-        "--no-auto-volume", action="store_true",
-        help="关闭按子文件夹自动新建/切换分卷（默认开启）",
-    )
+    _add_auto_volume_option(up)
     up.add_argument(
         "--use-ai", action="store_true",
         help="发布时选择使用AI (默认不使用)",
@@ -6708,8 +6710,7 @@ def main():
                     help="每次到点自动接续发布的章数（默认 2）")
     ls.add_argument("--use-ai", action="store_true",
                     help="勾选「稿件使用了 AI 创作」")
-    ls.add_argument("--no-auto-volume", action="store_true",
-                    help="关闭按子文件夹自动新建/切换分卷")
+    _add_auto_volume_option(ls)
     ls.add_argument("--delay", type=int, default=None,
                     help="章节间等待秒数（默认读取 config.json）")
     ls.add_argument("--once", action="store_true",
@@ -6769,7 +6770,7 @@ async def cmd_local_schedule_cli(args):
         args.times,
         args.per_run,
         use_ai=args.use_ai or cfg.get("use_ai", False),
-        auto_volume=(not args.no_auto_volume) and cfg.get("auto_volume", True),
+        auto_volume=_auto_volume_enabled(args, cfg),
         auto_unique=cfg.get("auto_unique", True),
         headless=headless,
         delay=delay,

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import subprocess
 import sys
@@ -324,7 +325,8 @@ def test_issue4_delete_api_verdict_and_reconcile() -> None:
 
     # 场景 B：批末拉取成功，但 id11 仍在平台上、id10 已消失 -> id10 计 deleted，id11 计 failed
     rec_part = fe.reconcile_deleted_targets(
-        [ch10, ch11], [], [], [{"item_id": "id11", "title": "第11章"}]
+        [ch10, ch11], [], [], [dict(ch11)],
+        after_volumes=[{"volume_id": "v1", "item_count": 1}]
     )
     check(
         "批末对账发现 id11 仍在平台 -> id10=deleted, id11=failed",
@@ -459,7 +461,7 @@ def test_dir_inference_and_misc() -> None:
     check("跳号卷2 首章 pos=96", fu.global_position(20001, {2: 95}) == 96)
     check("跳号卷3 首章 pos=212", fu.global_position(30001, {3: 211}) == 212)
 
-    check("DEFAULT_CONFIG 包含 auto_volume=True", fu.DEFAULT_CONFIG.get("auto_volume") is True)
+    check("DEFAULT_CONFIG 包含 auto_volume=False", fu.DEFAULT_CONFIG.get("auto_volume") is False)
     check("DEFAULT_CONFIG 包含 timer_daily_loop=False", fu.DEFAULT_CONFIG.get("timer_daily_loop") is False)
     check("DEFAULT_CONFIG 包含 timer_batch_size=2", fu.DEFAULT_CONFIG.get("timer_batch_size") == 2)
     for subcmd in ("create-volumes", "delete-chapters", "local-schedule", "upload"):
@@ -467,10 +469,81 @@ def test_dir_inference_and_misc() -> None:
             [sys.executable, str(ROOT / "fanqie_upload.py"), subcmd, "-h"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
+        if subcmd in ("upload", "local-schedule"):
+            check("两个入口均能显式打开或关闭自动分卷",
+                  "--auto-volume" in cp.stdout and "--no-auto-volume" in cp.stdout)
         check(f"子命令 {subcmd} -h 退出码 0", cp.returncode == 0, cp.stderr)
 
 
+def test_volume_safety():
+    vols = [{"volume_id": "101", "volume_name": "第一卷：归途", "index": 1},
+            {"volume_id": "103", "volume_name": "第三卷：归途", "index": 3}]
+    ch = dict(vols[1], item_id="987", title="第11章 风起")
+    with mock.patch.object(fu, "fetch_chapter_items", return_value=([ch], None, vols)), \
+            mock.patch.object(fu, "goto_with_login_retry") as goto:
+        for spec in ("第二卷", "第二卷：归途", "归途"):
+            check_raises("卷号缺失或卷名歧义时禁止执行", ValueError, lambda: asyncio.run(
+                fe.delete_chapters_on_manage_page(None, "1", "11", volume_name=spec)))
+        goto.assert_not_awaited()
+    check("跳号后按真实卷号定位", fe.resolve_unique_volume(vols, "第三卷") == vols[1])
+
+    # 当前标题也匹配时，仍须枚举弹窗中的分卷，避免跳过重名检测。
+    page = mock.MagicMock()
+    node = page.locator.return_value.first
+    node.wait_for = node.click = page.wait_for_timeout = mock.AsyncMock()
+    node.inner_text = mock.AsyncMock(return_value=vols[0]["volume_name"])
+    items = node.locator.return_value
+    items.count = mock.AsyncMock(return_value=2)
+    items.nth.return_value.locator.return_value.first.inner_text = mock.AsyncMock(
+        side_effect=[v["volume_name"] for v in vols])
+    with mock.patch.object(fe, "_dismiss_editor_tour"):
+        check_raises("同名卷不能直接沿用当前卷", RuntimeError, lambda: asyncio.run(
+            fe.ensure_editor_volume(page, "归途")), "歧义")
+
+    # 从入口执行，确认缺 ID 时连删除按钮都不查找，且下一章不会继续。
+    rows = [{"row_idx": 0, "title": ch["title"], "item_id": ""}]
+    page = mock.AsyncMock()
+    page.locator = mock.MagicMock()
+    page.evaluate.return_value = rows
+    with mock.patch.object(fu, "goto_with_login_retry", return_value=True), \
+            mock.patch.object(fu, "select_volume", return_value=True), \
+            mock.patch.object(fe, "_goto_manage_page_num"), \
+            mock.patch.object(fu, "fetch_chapter_items", return_value=(
+                [ch, dict(ch, item_id="986", title="第10章 前夜")], None, vols)):
+        result = asyncio.run(fe.delete_chapters_on_manage_page(page, "1", "10-11"))
+        page.locator.assert_not_called()
+        page.evaluate.assert_awaited_once()
+        check("同名行缺 ID 必须中止", len(result["failed"]) == 1)
+
+    for after, metadata, expected in [
+        ([], [], "unconfirmed"),
+        ([], [dict(vols[0], item_count=0)], "unconfirmed"),
+        ([], [dict(vols[1], item_count=1)], "unconfirmed"),
+        ([dict(ch, item_id="")], [dict(vols[1], item_count=1)], "unconfirmed"),
+        ([ch], [dict(vols[1], item_count=1)], "failed"),
+        ([], [dict(vols[1], item_count=0)], "deleted"),
+    ]:
+        with mock.patch.object(fu, "goto_with_login_retry", return_value=True), \
+                mock.patch.object(fu, "select_volume", return_value=True), \
+                mock.patch.object(fe, "_find_and_delete_row_in_current_volume",
+                                  return_value=("unconfirmed", "timeout")), \
+                mock.patch.object(fu, "fetch_chapter_items", side_effect=[
+                    ([ch], None, vols), (after, None, metadata)]):
+            result = asyncio.run(fe.delete_chapters_on_manage_page(page, "1", "11"))
+            check(f"批末分卷覆盖检查 {expected}", len(result[expected]) == 1
+                  and sum(len(result[k]) for k in ("failed", "deleted", "unconfirmed")) == 1)
+
+    parser = argparse.ArgumentParser()
+    fu._add_auto_volume_option(parser)
+    for flags, cfg, expected in [([], {}, False), ([], {"auto_volume": True}, True),
+                                 (["--auto-volume"], {}, True),
+                                 (["--no-auto-volume"], {"auto_volume": True}, False)]:
+        check("自动建卷显式选择优先于配置", fu._auto_volume_enabled(
+            parser.parse_args(flags), cfg) is expected)
+
+
 def main() -> None:
+    test_volume_safety()
     test_extract_pure_volume_name()
     test_issue1_unique_volume_resolution()
     test_issue2_continuity_and_gap_guards()

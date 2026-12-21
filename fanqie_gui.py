@@ -25,7 +25,7 @@ from pathlib import Path
 
 try:
     from fanqie_upload import (
-        load_config,
+        load_config, DEFAULT_CONFIG,
         parse_md_files, get_md_files, strip_md_formatting,
         deduplicate_titles, compute_schedule, validate_times,
         parse_chapter_spec, filter_by_chapter_spec, parse_time_spec,
@@ -1114,7 +1114,7 @@ class FanqieGUI:
         self.chk_headless.pack(side="left", padx=6)
         self.headless_var.trace_add("write", lambda *_: self._schedule_config_save())
 
-        self.auto_vol_var = tk.BooleanVar(value=bool(self._cfg.get("auto_volume", True)))
+        self.auto_vol_var = tk.BooleanVar(value=self._cfg.get("auto_volume", DEFAULT_CONFIG["auto_volume"]) is True)
         self.chk_auto_vol = ttk.Checkbutton(
             row_opts2, text="自动建卷/切卷", variable=self.auto_vol_var,
             command=self._refresh_preview)
@@ -5434,14 +5434,13 @@ class FanqieGUI:
             def _apply(vols_fetched):
                 if not dlg.winfo_exists():
                     return
-                if vols_fetched:
-                    self._volumes_cache[book_id] = vols_fetched
+                # 接口返回 volume_name，编辑和排期缓存需要 DOM 的 text/isActive，不能混写。
                 new_opts = build_delete_volume_options(vols_fetched)
                 vol_label_to_spec.clear()
                 vol_label_to_spec.update(dict(new_opts))
                 cmb_del_vol["values"] = [lbl for lbl, _ in new_opts]
                 if vol_var.get() not in vol_label_to_spec:
-                    vol_var.set(new_opts[0][0])
+                    vol_var.set("")
                 btn_load_vol.configure(state="normal", text="↻ 读取分卷")
 
             async def _task():
@@ -5478,7 +5477,10 @@ class FanqieGUI:
         def _start_survey():
             spec = spec_var.get().strip()
             selected_label = vol_var.get()
-            vol = vol_label_to_spec.get(selected_label)
+            if selected_label not in vol_label_to_spec:
+                messagebox.showwarning("请重新选择分卷", "原分卷已不在列表中，请重新选择删除范围。", parent=dlg)
+                return
+            vol = vol_label_to_spec[selected_label]
             if not parse_chapter_spec(spec):
                 messagebox.showwarning(
                     "格式错误", "请输入有效的章节号范围，例如：96-188 或 180,185-188", parent=dlg)

@@ -16,6 +16,8 @@
 
 运行:  python tests/test_gui_start.py
 """
+import asyncio
+from unittest import mock
 import sys
 import tempfile
 import traceback
@@ -63,7 +65,9 @@ def main():
 
     app = None
     try:
-        app = fanqie_gui.FanqieGUI()
+        with mock.patch.object(fanqie_gui, "load_config", return_value=fanqie_gui.DEFAULT_CONFIG.copy()):
+            app = fanqie_gui.FanqieGUI()
+        check("新配置默认关闭自动建卷", not app.auto_vol_var.get())
         app.root.update_idletasks()
         check("GUI 构造成功（初始化不崩）", True)
         txt = app.btn_audit.cget("text")
@@ -88,6 +92,30 @@ def main():
         check(f"引导栏按钮跟第 {_step} 步指向的那颗按钮说同一件事",
               app.btn_guide_cta.cget("text") == _expect,
               f"{app.btn_guide_cta.cget('text')!r} vs {_expect!r}")
+        # 实际点删章窗口的读取分卷，复用编辑入口的缓存应仍然能读 text。
+        original = [{"text": "第一卷：初遇", "isActive": True}]
+        app._volumes_cache["demo"] = original
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        with mock.patch.object(app, "_tool_precheck", return_value="demo"), \
+                mock.patch.object(app.worker, "submit", side_effect=asyncio.run), \
+                mock.patch.object(app, "_after", side_effect=lambda delay, cb: cb()), \
+                mock.patch("fanqie_ext.run_fetch_volumes_session", return_value=[
+                    {"volume_name": "第二卷：远行", "volume_id": "2"}]):
+            app._on_tool_delete_chapters()
+            dialog = next(w for w in app.root.winfo_children()
+                          if isinstance(w, tk.Toplevel) and w.title() == "批量删除章节")
+            button = next(w for w in widgets(dialog) if isinstance(w, fanqie_gui.ttk.Button)
+                          and "读取分卷" in w.cget("text"))
+            button.invoke()
+            combo = next(w for w in widgets(dialog) if isinstance(w, fanqie_gui.ttk.Combobox))
+            check("删章弹窗使用接口分卷", "第二卷：远行" in combo["values"])
+            check("编辑和排期仍能使用原缓存", app._volumes_cache["demo"] == original)
+            dialog.destroy()
         check("构造完没有把状态写进用户目录",
               not (REPO / ".gui_state.json.tmp").exists())
     except Exception as e:
