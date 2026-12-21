@@ -386,6 +386,47 @@ def test_issue5_gui_cancellable_and_preserved_cancel_flag() -> None:
     check("_tool_done 清理了日志 handler", dummy.log_removed is True)
 
 
+def test_ui_improvements_preview_vol_and_dropdown() -> None:
+    print("== [界面优化 1/2/3] 预览分卷列、删章只读下拉框与未签约引导 ==")
+    # 1. 下拉框选项构造
+    opts_empty = fe.build_delete_volume_options(None)
+    check("空缓存仅含全部分卷项", opts_empty == [(fe.ALL_VOLUMES_OPTION_LABEL, None)], str(opts_empty))
+
+    opts_api = fe.build_delete_volume_options([
+        {"volume_id": "v1", "volume_name": "第一卷：争命"},
+        {"volume_id": "v2", "volume_name": "第二卷：魔心"},
+        {"volume_id": "v1", "volume_name": "第一卷：争命"},  # 去重
+    ])
+    check(
+        "接口分卷列表优先绑定 volume_id 且去重",
+        opts_api == [
+            (fe.ALL_VOLUMES_OPTION_LABEL, None),
+            ("第一卷：争命", "v1"),
+            ("第二卷：魔心", "v2"),
+        ],
+        str(opts_api),
+    )
+
+    opts_dom = fe.build_delete_volume_options([{"text": "第一卷：争命"}, {"text": "第二卷：魔心"}])
+    check(
+        "DOM 缓存分卷保留完整卷名",
+        opts_dom == [
+            (fe.ALL_VOLUMES_OPTION_LABEL, None),
+            ("第一卷：争命", "第一卷：争命"),
+            ("第二卷：魔心", "第二卷：魔心"),
+        ],
+        str(opts_dom),
+    )
+
+    # 2. 源码级契约检查
+    gui_src = (ROOT / "fanqie_gui.py").read_text(encoding="utf-8")
+    up_src = (ROOT / "fanqie_upload.py").read_text(encoding="utf-8")
+    check("预览区包含每章目标分卷展示 [卷:...]", "[卷:{target_vols[i]}]" in gui_src)
+    check("预览摘要包含自动分卷统计", "自动分卷: {len(distinct_vols)} 卷" in gui_src)
+    check("批量删章限定分卷使用只读下拉框", "cmb_del_vol = ttk.Combobox(" in gui_src)
+    check("定时发布无开关报错包含未签约每日循环引导", "未签约作品" in up_src and "每日循环" in up_src)
+
+
 def test_dir_inference_and_misc() -> None:
     print("== 目录映射、每日时间计算、跳号分卷与 CLI 冒烟 ==")
     with tempfile.TemporaryDirectory() as tmp:
@@ -436,6 +477,7 @@ def main() -> None:
     test_issue3_locked_delete_targets_and_row_identity()
     test_issue4_delete_api_verdict_and_reconcile()
     test_issue5_gui_cancellable_and_preserved_cancel_flag()
+    test_ui_improvements_preview_vol_and_dropdown()
     test_dir_inference_and_misc()
     print("\nALL PASSED")
 

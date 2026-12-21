@@ -252,6 +252,46 @@ def infer_volume_names_from_dir(directory: Path) -> list[str]:
     return result
 
 
+ALL_VOLUMES_OPTION_LABEL = "全部分卷（不限）"
+
+
+def build_delete_volume_options(raw_vols: list | None) -> list[tuple[str, str | None]]:
+    """将平台分卷缓存或接口列表转为「批量删章」下拉框选项。
+
+    返回 [(显示文本, 传给删除接口的精确标识或 None), ...]，第 0 项固定为「全部分卷（不限）」。
+    优先绑定唯一 volume_id（若存在），其次保留平台原始完整分卷名，杜绝手打拼错或填串框。
+    """
+    options: list[tuple[str, str | None]] = [(ALL_VOLUMES_OPTION_LABEL, None)]
+    seen_labels: set[str] = set()
+    for v in raw_vols or []:
+        if isinstance(v, dict):
+            label = (v.get("volume_name") or v.get("text") or "").strip()
+            vid = str(v.get("volume_id") or "").strip() or None
+        else:
+            label = str(v or "").strip()
+            vid = None
+        if not label or label in seen_labels:
+            continue
+        seen_labels.add(label)
+        options.append((label, vid or label))
+    return options
+
+
+async def run_fetch_volumes_session(book_id: str, *, headless: bool = False) -> list[dict]:
+    """拉取指定作品的真实分卷列表（含 volume_id 与 volume_name），供删章下拉框使用。"""
+    from playwright.async_api import async_playwright
+    from fanqie_upload import close_browser_safely, create_context, fetch_chapter_items
+
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        page = await context.new_page()
+        try:
+            _items, _seed, vols = await fetch_chapter_items(page, book_id)
+            return list(vols or [])
+        finally:
+            await close_browser_safely(browser)
+
+
 def build_target_volumes_for_files(files: list[Path], base_dir: Path | None = None) -> list[str | None]:
     """为每个本地章节文件推断其所属目标分卷纯名。
 

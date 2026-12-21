@@ -4578,7 +4578,11 @@ async def publish_scheduled(page, date_str: str, time_str: str, *, use_ai: bool 
     if switched == "not_found":
         # 开关没找到，日期框必然不出现——直接快速失败，不空等整个 timeout，
         # 也给出真因而非误导性的"等待日期输入框超时"
-        raise RuntimeError("未找到定时发布开关，页面结构可能已变更")
+        raise RuntimeError(
+            "未找到定时发布开关（未签约作品后台通常不开放平台定时发布，"
+            "请改用左下角「定时执行」→ 勾选「每日循环」或命令行 local-schedule；"
+            "若已签约则可能为页面结构已变更）"
+        )
     # 等待日期输入框出现
     try:
         await page.wait_for_selector("input[placeholder='请选择日期']", timeout=_browser_timeout)

@@ -202,18 +202,20 @@ SECTION_HELP = {
                   "「自动处理重名」给本地重名的标题追加章号后缀（番茄不允许同名章节）；"
                   "「按修改日期筛选」只挑近期改过的章节。",
     "操作模式": "五种操作，按需选一：\n"
-                "· 定时发布：排好日期时间，到点自动发布\n"
+                "· 定时发布（平台定时，通常需作品已签约）：一次性传给番茄并设好未来日期时间，关电脑也会按时发\n"
                 "· 立即发布：上传后马上发布\n"
                 "· 存草稿：只上传存草稿，稍后自己手动发\n"
                 "· 修改内容：用本地文件替换平台上已有章节的正文\n"
                 "· 修改排期：只改已有章节的发布时间，不动正文\n"
                 "所有模式都能「按章节号筛选」，只操作指定范围（如 1,3,5-10）的章节。\n"
+                "未签约作品若后台无「定时发布」开关，请改用左下角「定时执行」→ 勾选「每日循环」。\n"
                 "定时发布还可勾「接着上次往后排」：不用自己填起始日期、也不用挑哪几章——"
                 "工具去平台看已经排到哪一刻，先填满那天剩下的时间点再逐日往后排，且只发平台上还没有的章。"
                 "旁边「排到 N 天后」留空就全排上去，填 N 则只排到那天为止。",
-    "定时执行": "设定一个未来时刻（格式 YYYY-MM-DD HH:MM），到点自动执行当前所选操作（仅一次），"
-                "适合无人值守（比如半夜自动上传）。到点若有任务在跑会等它结束再执行，"
-                "触发前会重新读取一次章节目录。",
+    "定时执行": "本机定时触发（期间程序与电脑需保持运行）：\n"
+                "· 不勾「每日循环」：到设定时刻自动执行一次当前所选操作；\n"
+                "· 勾「每日循环」（专为未签约/无平台定时开关作品设计）：到点自动查平台末章，"
+                "走立即发布续发指定章数（含自动建卷/切卷与缺口防呆），发完自动预约明天同一时刻。",
 }
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1073,12 @@ class FanqieGUI:
                 value=val, command=self._on_mode_change,
                 style="Mode.TRadiobutton")
             rb.pack(side="left", padx=(0, 12))
+            if val == "schedule":
+                self._attach_tooltip(
+                    rb,
+                    "番茄后台自带的「平台定时发布」（通常需作品已签约）。\n"
+                    "未签约作品若后台没有定时开关，请用左下角「定时执行」→ 勾选「每日循环」。",
+                )
             self._mode_radios.append(rb)
 
         # 发布选项（两行）。三个勾选 + 排期参数原先挤在两行里，窗口宽度低于
@@ -1108,7 +1116,8 @@ class FanqieGUI:
 
         self.auto_vol_var = tk.BooleanVar(value=bool(self._cfg.get("auto_volume", True)))
         self.chk_auto_vol = ttk.Checkbutton(
-            row_opts2, text="自动建卷/切卷", variable=self.auto_vol_var)
+            row_opts2, text="自动建卷/切卷", variable=self.auto_vol_var,
+            command=self._refresh_preview)
         self.chk_auto_vol.pack(side="left", padx=6)
         self._attach_tooltip(
             self.chk_auto_vol,
@@ -3682,6 +3691,22 @@ class FanqieGUI:
             except (ValueError, tk.TclError):
                 pass
 
+        # 目标分卷预览：勾选「自动建卷/切卷」时显示每章将发往的分卷，上传前一眼防串卷
+        target_vols: list[str | None] | None = None
+        distinct_vols: list[str] = []
+        if getattr(self, "auto_vol_var", None) and self.auto_vol_var.get():
+            try:
+                from fanqie_ext import build_target_volumes_for_files
+                _bdir_s = self.dir_var.get().strip()
+                target_vols = build_target_volumes_for_files(
+                    self.files, Path(_bdir_s) if _bdir_s else None)
+                for _i in kept_set:
+                    if _i < len(target_vols) and target_vols[_i]:
+                        if target_vols[_i] not in distinct_vols:
+                            distinct_vols.append(target_vols[_i])
+            except Exception:
+                target_vols = None
+
         lines = []
         total_words = 0
         kept_words = 0
@@ -3696,11 +3721,14 @@ class FanqieGUI:
                 kept_words += wc
                 kept_items.append((num, title))
                 num_str = f"第{num}章" if num else "无章号"
+                vol_str = ""
+                if target_vols and i < len(target_vols) and target_vols[i]:
+                    vol_str = f"  [卷:{target_vols[i]}]"
                 sched_str = ""
                 if schedule:
                     sched_str = f"  [{schedule[sched_idx][0]} {schedule[sched_idx][1]}]"
                 sched_idx += 1
-                lines.append(f"  {sched_idx:3d}. {num_str} {title}  ({wc}字){sched_str}")
+                lines.append(f"  {sched_idx:3d}. {num_str} {title}{vol_str}  ({wc}字){sched_str}")
             else:
                 if num is None:
                     skip_no_num += 1
@@ -3719,6 +3747,8 @@ class FanqieGUI:
         count_str = (f"{kept_count}/{len(self.files)}" if filter_active
                      else str(len(self.files)))
         summary = f"总计: {count_str} 章, {display_words} 字 | 模式: {MODE_LABELS[mode]}"
+        if distinct_vols:
+            summary += f" | 自动分卷: {len(distinct_vols)} 卷"
         if autocont_wait:
             summary += " | 自动接续: 正在读平台队列，稍候"
         elif autocont_start:
@@ -5356,7 +5386,11 @@ class FanqieGUI:
         book_id = self._tool_precheck()
         if not book_id:
             return
-        from fanqie_ext import run_delete_chapters_session
+        from fanqie_ext import (
+            build_delete_volume_options,
+            run_delete_chapters_session,
+            run_fetch_volumes_session,
+        )
 
         dlg = tk.Toplevel(self.root)
         dlg.title("批量删除章节")
@@ -5367,15 +5401,70 @@ class FanqieGUI:
         frm = ttk.Frame(dlg, padding=14)
         frm.pack(fill="both", expand=True)
 
-        ttk.Label(frm, text="要删除的章节号范围（如 96-188 或 180,185-188）：").pack(anchor="w")
+        ttk.Label(frm, text="要删除的章节号范围（例如 96-188 连删，或 180,185-188）：").pack(anchor="w")
         spec_var = tk.StringVar(value="")
-        ent_spec = ttk.Entry(frm, textvariable=spec_var, width=36)
+        ent_spec = ttk.Entry(frm, textvariable=spec_var, width=40)
         ent_spec.pack(fill="x", pady=(4, 10))
         ent_spec.focus_set()
 
-        ttk.Label(frm, text="限定分卷（可选，留空表示全卷匹配；如 争命 或 第一卷：争命）：").pack(anchor="w")
-        vol_var = tk.StringVar(value="")
-        ttk.Entry(frm, textvariable=vol_var, width=36).pack(fill="x", pady=(4, 10))
+        ttk.Label(frm, text="限定分卷（下拉选择，避免手打错误）：").pack(anchor="w")
+        vol_row = ttk.Frame(frm)
+        vol_row.pack(fill="x", pady=(4, 10))
+
+        # 优先使用已缓存的平台分卷列表构造只读下拉选项
+        vol_options = build_delete_volume_options(self._volumes_cache.get(book_id))
+        vol_label_to_spec: dict[str, str | None] = dict(vol_options)
+        vol_var = tk.StringVar(value=vol_options[0][0])
+        cmb_del_vol = ttk.Combobox(
+            vol_row,
+            textvariable=vol_var,
+            values=[lbl for lbl, _ in vol_options],
+            state="readonly",
+            width=26,
+        )
+        cmb_del_vol.pack(side="left", fill="x", expand=True)
+
+        def _refresh_del_vols():
+            btn_load_vol.configure(state="disabled", text="读取中…")
+            hl_now = self.headless_var.get()
+
+            async def _fetch():
+                return await run_fetch_volumes_session(book_id, headless=hl_now)
+
+            def _apply(vols_fetched):
+                if not dlg.winfo_exists():
+                    return
+                if vols_fetched:
+                    self._volumes_cache[book_id] = vols_fetched
+                new_opts = build_delete_volume_options(vols_fetched)
+                vol_label_to_spec.clear()
+                vol_label_to_spec.update(dict(new_opts))
+                cmb_del_vol["values"] = [lbl for lbl, _ in new_opts]
+                if vol_var.get() not in vol_label_to_spec:
+                    vol_var.set(new_opts[0][0])
+                btn_load_vol.configure(state="normal", text="↻ 读取分卷")
+
+            async def _task():
+                res_v, err_v = None, None
+                try:
+                    res_v = await _fetch()
+                except Exception as e:
+                    err_v = str(e)
+                def _finish():
+                    if not dlg.winfo_exists():
+                        return
+                    if err_v:
+                        btn_load_vol.configure(state="normal", text="↻ 读取分卷")
+                        messagebox.showwarning("读取分卷失败", err_v, parent=dlg)
+                    else:
+                        _apply(res_v)
+                self._after(0, _finish)
+
+            self.worker.submit(_task())
+
+        btn_load_vol = ttk.Button(vol_row, text="↻ 读取分卷", command=_refresh_del_vols)
+        btn_load_vol.pack(side="right", padx=(6, 0))
+        self._attach_tooltip(btn_load_vol, "从番茄后台实时拉取该作品的全部分卷列表")
 
         ttk.Label(
             frm,
@@ -5388,7 +5477,8 @@ class FanqieGUI:
 
         def _start_survey():
             spec = spec_var.get().strip()
-            vol = vol_var.get().strip() or None
+            selected_label = vol_var.get()
+            vol = vol_label_to_spec.get(selected_label)
             if not parse_chapter_spec(spec):
                 messagebox.showwarning(
                     "格式错误", "请输入有效的章节号范围，例如：96-188 或 180,185-188", parent=dlg)
@@ -5408,7 +5498,7 @@ class FanqieGUI:
                     vol_hint = ("、".join(seen_vols) if seen_vols else "无")
                     detail = (
                         f"批量删章预览：范围 {spec}"
-                        + (f"（限定分卷: {vol}）" if vol else "")
+                        + (f"（限定分卷: {selected_label}）" if vol else "")
                         + f" 未匹配到任何平台章节。\n"
                         f"平台共拉取到 {total_fetched} 章；当前有章节的分卷：{vol_hint}"
                     )
