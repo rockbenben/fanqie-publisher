@@ -65,6 +65,25 @@ class SafetyTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(RuntimeError):
                         await ext.run_local_schedule_loop(Path(tmp), "book", "08:00", 1, once=once)
 
+    def test_volume_identity_keeps_title_and_ordinal(self):
+        for platform, local in [
+            ("第二卷：上篇：归途", "02_卷二_下篇：归途"),
+            ("第二卷：归途（2025）", "第2卷：归途（2026）"),
+            ("第二卷：归途", "01_卷一_归途"),
+            ("第二卷：归途（第1章）", "第二卷：归途"),
+            ("第二卷：" + "风" * 16, "第二卷：" + "风" * 16 + "雪"),
+        ]:
+            with self.subTest(local=local):
+                volumes = [dict(volume_id="v", volume_name=platform)]
+                self.assertFalse(ext.volume_names_match(platform, ext.volume_target(local)))
+                with self.assertRaises(ValueError):
+                    ext.resolve_unique_volume(volumes, local)
+        target = ext.volume_target("02_卷二_下篇：归途（第 20–39 章）")
+        self.assertEqual(target, "第2卷：下篇：归途")
+        self.assertTrue(ext.volume_names_match("第二卷：下篇:归途", target))
+        with self.assertRaisesRegex(ValueError, "16"):
+            ext.plan_volume_creation([], ["风" * 17])
+
     def test_directory_volume_conflict(self):
         target = ext.build_target_volumes_for_files([Path("02_卷二_起点/2.md")], Path("."))[0]
         self.assertFalse(ext.volume_names_match("第一卷：起点", target))
@@ -117,6 +136,13 @@ class SafetyTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(RuntimeError, "不完整"):
                         await ext.run_local_schedule_once(Path(tmp), "book", 1)
                     write.assert_not_awaited()
+            with_extra = snapshot(11, 11)
+            with_extra[0][-1]["title"] = "番外"
+            fetch.return_value = with_extra
+            for preview in (True, False):
+                with self.assertRaisesRegex(RuntimeError, "第11章.*第12个位置"):
+                    await ext.run_local_schedule_once(Path(tmp), "book", 1, dry_run=preview)
+                write.assert_not_awaited()
             fetch.return_value = snapshot(10, 10)
             await ext.run_local_schedule_once(Path(tmp), "book", 1)
             write.assert_awaited_once()

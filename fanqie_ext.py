@@ -37,7 +37,7 @@ _VOL_PREFIX_RE = re.compile(
     r"^(?:第\s*[一二三四五六七八九十百千万零〇\d]+\s*卷|卷\s*[一二三四五六七八九十百千万零〇\d]+)"
     r"[\s:：·•._\-—]+"
 )
-_FULL_VOL_COLON_RE = re.compile(r"^[^:：]{1,12}[:：]\s*(.+)$")
+_CHAPTER_RANGE_RE = re.compile(r"[（(]\s*第?\s*\d+\s*[-–—~～至]\s*\d+\s*章\s*[)）]\s*$")
 
 # 仅匹配「纯卷序号」（不含具体卷名），如 "第一卷"、"卷一"、"第2卷"、"2"
 _PURE_VOL_ORDINAL_RE = re.compile(
@@ -110,30 +110,14 @@ def normalize_full_volume_name(raw_name: str) -> str:
 
 
 def extract_pure_volume_name(raw_name: str) -> str:
-    """从目录名或完整卷名中提取适合填入番茄「请输入分卷名字」的纯卷名。
-
-    番茄新建分卷时会自动添加「第X卷：」前缀，输入框只填纯卷名（最多 16 字）。
-    """
-    name = (raw_name or "").strip()
-    if not name:
-        return ""
-    # 去掉类似 "（第 001–095 章）" 的尾注
-    name = re.sub(r"[（(]\s*第?\s*\d+.*?[)）]\s*$", "", name).strip()
-    # 去掉前导排序编号，如 "01_" / "02-" / "10 "
-    name = _LEADING_NUM_RE.sub("", name).strip()
-    # 去掉 "卷一_" / "第一卷：" / "卷三 · " 等卷序号前缀
-    name = _VOL_PREFIX_RE.sub("", name).strip()
-    # 若仍有 "xxx：yyy" 形式，取冒号后部分
-    m = _FULL_VOL_COLON_RE.match(name)
-    if m and m.group(1).strip():
-        name = m.group(1).strip()
-    return name[:MAX_VOLUME_NAME_LEN].strip()
+    """仅去掉目录排序号、卷号和明确的章节范围。保留副标题、年份及完整长度。"""
+    name = _LEADING_NUM_RE.sub("", raw_name.strip()).strip()
+    return _CHAPTER_RANGE_RE.sub("", _VOL_PREFIX_RE.sub("", name)).strip()
 
 
 def normalize_volume_key(name: str) -> str:
-    """用于精确对比两个分卷的纯卷名（去空白、小写化；不做子串包含）。"""
-    pure = extract_pure_volume_name(name)
-    return re.sub(r"\s+", "", pure).lower()
+    """平台标题没有本地目录注释，不能把真实卷名中的数字或括号删掉。"""
+    return normalize_full_volume_name(_VOL_PREFIX_RE.sub("", name.strip()))
 
 
 def volume_names_match(existing_full_name: str, target_name: str) -> bool:
@@ -149,6 +133,7 @@ def volume_names_match(existing_full_name: str, target_name: str) -> bool:
         return False
     if normalize_full_volume_name(existing_full_name) == normalize_full_volume_name(target_name):
         return True
+    target_name = _LEADING_NUM_RE.sub("", target_name.strip()).strip()
     target_ord = extract_volume_ordinal(target_name)
     if target_ord is not None:
         ex_ord = extract_prefix_volume_ordinal(existing_full_name)
@@ -220,20 +205,12 @@ def resolve_unique_volume(vols: list[dict], volume_spec: str) -> dict:
         avail = "、".join(v.get("volume_name") or str(v.get("volume_id")) for v in vols)
         raise ValueError(f"未找到第 {spec_ord} 卷（平台现有分卷：{avail}）")
 
-    if extract_prefix_volume_ordinal(spec) is not None:
-        matches = [v for v in vols if volume_names_match(v.get("volume_name") or "", spec)]
-        if matches:
-            return _finish(matches, "卷号与卷名")
+    # 与编辑器共用匹配规则，避免「01_卷一_归途」绕过卷号校验。
+    matches = [v for v in vols if volume_names_match(v.get("volume_name") or "", spec)]
+    if matches:
+        return _finish(matches, "卷号与卷名")
+    if extract_prefix_volume_ordinal(_LEADING_NUM_RE.sub("", spec)) is not None:
         raise ValueError(f"未找到完整分卷名「{spec}」，请核对卷号和卷名")
-
-    # 4. 纯卷名精确匹配
-    spec_key = normalize_volume_key(spec)
-    pure_hits = [
-        v for v in vols
-        if spec_key and normalize_volume_key(v.get("volume_name") or "") == spec_key
-    ]
-    if pure_hits:
-        return _finish(pure_hits, "纯卷名")
 
     avail = "、".join(v.get("volume_name") or str(v.get("volume_id")) for v in vols)
     raise ValueError(f"未找到唯一匹配的分卷「{spec}」（平台现有分卷：{avail}）")
@@ -253,6 +230,9 @@ def plan_volume_creation(existing: list[str], targets: list[str]) -> list[str]:
     """编辑器和手动建卷都要拒绝同名异卷、同卷异名和无法确认的卷号。"""
     missing = []
     for target in targets:
+        # 截断后可能命中另一卷，不能用输入框上限来决定卷名是否相同。
+        if len(extract_pure_volume_name(target)) > MAX_VOLUME_NAME_LEN:
+            raise ValueError(f"「{target}」的卷名超过 {MAX_VOLUME_NAME_LEN} 字，请缩短后再新建。")
         names = existing + missing
         hits = [n for n in names if volume_names_match(n, target)]
         if len(hits) > 1:
@@ -380,7 +360,7 @@ async def _add_volume_in_modal(page, modal_sel: str, add_btn_sel: str, pure_name
         raise RuntimeError(
             f"无法新建分卷「{pure_name}」：未出现分卷名输入框（番茄平台同一时间仅允许存在 1 个空白分卷）"
         )
-    await inp.fill(pure_name[:MAX_VOLUME_NAME_LEN])
+    await inp.fill(pure_name)
     await page.wait_for_timeout(200)
 
     confirm_icon = modal.locator("i.tomato-confirm").first
@@ -1606,6 +1586,12 @@ async def run_local_schedule_once(
             sub_files, sub_parsed, remaining = select_next_local_chapters(
                 files, parsed, max_num, batch_size, skipped_files=skipped_files
             )
+            # 体检允许无章号的番外，但它仍占一个位置。若继续追加，下一轮才会报错位。
+            if sub_parsed and len(items) != max_num:
+                raise RuntimeError(
+                    f"第{max_num + 1}章将排在全书第{len(items) + 1}个位置，已停止续发。"
+                    "请核对平台上的番外、无章号章节和正文顺序。"
+                )
             if dry_run or not sub_parsed:
                 return {
                     "platform_max": max_num,
