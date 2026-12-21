@@ -4536,6 +4536,13 @@ class FanqieGUI:
         if not self._ask_yes_no("确认上传", msg):
             return
 
+        # 与已确认的文件列表一起固定分卷，后台线程不再读可能已变化的 Tk 控件。
+        target_volumes = None
+        if self.auto_vol_var.get():
+            from fanqie_ext import build_target_volumes_for_files
+            base = self.dir_var.get().strip()
+            target_volumes = build_target_volumes_for_files(files, Path(base) if base else None)
+
         # 开始
         delay = self._begin_task(count, MODE_LABELS[mode])
 
@@ -4560,14 +4567,6 @@ class FanqieGUI:
                         await close_browser_safely(browser)
                         self._after(0, self._upload_done, 0, 0)
                         return
-
-                    # 按子文件夹自动推断每章所属目标分卷（勾选「自动建卷/切卷」时生效）
-                    target_volumes = None
-                    if getattr(self, "auto_vol_var", None) and self.auto_vol_var.get():
-                        from fanqie_ext import build_target_volumes_for_files
-                        base_dir_str = self.dir_var.get().strip()
-                        base_dir_path = Path(base_dir_str) if base_dir_str else None
-                        target_volumes = build_target_volumes_for_files(files, base_dir_path)
 
                     # 批次循环与收尾对账在共用执行器里（CLI 同一份实现），
                     # GUI 只注入取消检查与进度回调。
@@ -5387,7 +5386,7 @@ class FanqieGUI:
         if not book_id:
             return
         from fanqie_ext import (
-            build_delete_volume_options,
+            build_delete_volume_options, deletion_summary,
             run_delete_chapters_session,
             run_fetch_volumes_session,
         )
@@ -5550,21 +5549,13 @@ class FanqieGUI:
                             0, self._update_progress, done, tot))
 
                 def after_del(out):
-                    d_ok = len(out.get("deleted") or [])
-                    d_fail = len(out.get("failed") or [])
-                    d_unconf = len(out.get("unconfirmed") or [])
-                    rec_err = out.get("reconcile_error")
-                    cancelled = bool(getattr(self, "_last_tool_cancelled", False)) or bool(out.get("cancelled"))
-                    status = "已取消" if cancelled else "删除完成"
-                    summary = f"确认已删除 {d_ok} 章，失败 {d_fail} 章"
-                    if d_unconf:
-                        summary += f"，未确认 {d_unconf} 章"
-                    if rec_err:
-                        summary += f"\n⚠ {rec_err}"
+                    cancelled = bool(getattr(self, "_last_tool_cancelled", False)) or out.get("cancelled")
+                    status = "已取消" if cancelled else ("已中止" if out.get("stop_reason") else "已结束")
+                    warn = out.get("stop_reason") or out["failed"] or out["unconfirmed"]
                     self._notify(
-                        "info" if (d_fail == 0 and d_unconf == 0) else "warning",
+                        "warning" if warn else "info",
                         f"批量删章{status}",
-                        summary + "\n详细记录见下方「运行日志」。")
+                        deletion_summary(out) + "\n详细记录见下方「运行日志」。")
 
                 self._run_tool_task(run_del, after_del, cancellable=True, show_log=True)
 

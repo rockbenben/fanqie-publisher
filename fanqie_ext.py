@@ -712,6 +712,37 @@ def interpret_delete_response(status: int, body_text: str) -> tuple[str, str]:
     return "fail", f"接口拒绝(code={code})" + (f": {msg}" if msg else "")
 
 
+def _chapter_coverage(items, volumes):
+    """返回实际可见的章节 ID 和经卷内总数核实的分卷 ID。"""
+    # 分卷列表丢失时抓取可能退化成只查当前卷。只有目标卷被完整读取，
+    # 且每行都有可核实的 ID，才能根据“不在列表中”判定删除成功。
+    remaining_ids = set()
+    counts: dict[str, int] = {}
+    for it in items:
+        iid = str(it.get("item_id") or "").strip()
+        vid = str(it.get("volume_id") or "").strip()
+        counts[vid] = counts.get(vid, 0) + 1
+        if iid:
+            remaining_ids.add(iid)
+    # ID 缺失或重复时，章数相等也可能是漏了另一章。
+    if len(remaining_ids) != len(items):
+        return remaining_ids, set()
+    covered = set()
+    for vol in volumes or []:
+        vid = str(vol.get("volume_id") or "").strip()
+        if vid and str(vol.get("item_count")) == str(counts.get(vid, 0)):
+            covered.add(vid)
+    return remaining_ids, covered
+
+
+def _require_full_inventory(items, volumes):
+    # 续发要推算全书末章，比只查指定卷的删章对账更严格。
+    _, covered = _chapter_coverage(items, volumes)
+    if (not volumes or len(covered) != len(volumes)
+            or any(str(it.get("volume_id") or "").strip() not in covered for it in items)):
+        raise RuntimeError("平台分卷或章节列表不完整，无法确定末章，已停止续发。请刷新作品后重试。")
+
+
 def reconcile_deleted_targets(
     attempted_ok: list[dict],
     attempted_unconfirmed: list[dict],
@@ -741,24 +772,7 @@ def reconcile_deleted_targets(
             "reconcile_error": err_msg,
         }
 
-    # 分卷列表丢失时抓取可能退化成只查当前卷。只有目标卷被完整读取，
-    # 且每行都有可核实的 ID，才能根据“不在列表中”判定删除成功。
-    remaining_ids = set()
-    by_volume: dict[str, list[str]] = {}
-    for it in after_items:
-        iid = str(it.get("item_id") or "").strip()
-        vid = str(it.get("volume_id") or "").strip()
-        by_volume.setdefault(vid, []).append(iid)
-        if iid:
-            remaining_ids.add(iid)
-    covered = set()
-    for vol in after_volumes or []:
-        vid = str(vol.get("volume_id") or "").strip()
-        ids = by_volume.get(vid, [])
-        count = vol.get("item_count")
-        if (vid and all(ids) and len(set(ids)) == len(ids)
-                and str(count) == str(len(ids))):
-            covered.add(vid)
+    remaining_ids, covered = _chapter_coverage(after_items, after_volumes)
     deleted: list[dict] = []
     unconfirmed: list[dict] = []
 
@@ -1117,66 +1131,73 @@ async def delete_chapters_on_manage_page(
     total = len(targets)
     has_multi_vols = bool(vols and len(vols) > 1)
 
-    for idx, ch in enumerate(targets, 1):
-        if cancel_check and cancel_check():
-            logger.info("用户取消批量删除，已安全停止。")
-            cancelled = True
-            break
-
-        title = ch["title"]
-        vname = ch["volume_name"]
-        iid = ch["item_id"]
-
-        if has_multi_vols and vname and vname != current_vol_selected:
-            ok_sel = await select_volume(page, vname)
-            if not ok_sel:
-                err = f"切换到分卷「{vname}」失败"
-                logger.error(f"[{idx}/{total}] {title}: {err}")
-                failed.append((ch, err))
-                consec_fail += 1
-                if consec_fail >= 3:
-                    logger.error("连续失败 3 次，自动熔断停止。")
-                    break
-                continue
-            current_vol_selected = vname
-            await page.wait_for_timeout(1200)
-
-        logger.info(f"[删章 {idx}/{total}] {title}（卷: {vname or '默认'}, id={iid}）")
-        try:
-            state, msg = await _find_and_delete_row_in_current_volume(page, iid, title)
-        except DeleteTargetDriftError as exc:
-            # 停止新的删除，但前面已经点过确认的章节仍须对账。
-            failed.append((ch, str(exc)))
-            logger.error(f"已停止删除：{exc}")
-            break
-        if state == "ok":
-            attempted_ok.append(ch)
-            consec_fail = 0
-            logger.info(f"  ✓ 接口确认已删除: {title}")
-        elif state == "unconfirmed":
-            attempted_unconfirmed.append(ch)
-            consec_fail = 0
-            logger.warning(f"  ? 暂未收到接口确认（待批末对账）: {title} -> {msg}")
-        else:
-            failed.append((ch, msg))
-            consec_fail += 1
-            logger.error(f"  ✗ 删除失败: {title} -> {msg}")
-            if consec_fail >= 3:
-                logger.error("连续失败 3 次，自动熔断停止。")
-                break
-
-        if progress_cb:
-            try:
-                progress_cb(idx, total)
-            except Exception:
-                pass
-
-        if delay > 0 and idx < total:
+    stop_reason = None
+    in_flight = None
+    failure_limit = 3
+    try:
+        for idx, ch in enumerate(targets, 1):
             if cancel_check and cancel_check():
                 logger.info("用户取消批量删除，已安全停止。")
                 cancelled = True
                 break
-            await page.wait_for_timeout(int(delay * 1000))
+
+            title = ch["title"]
+            vname = ch["volume_name"]
+            iid = ch["item_id"]
+
+            logger.info(f"[删章 {idx}/{total}] {title}（卷: {vname or '默认'}, id={iid}）")
+            needs_switch = has_multi_vols and vname and vname != current_vol_selected
+            if needs_switch and not await select_volume(page, vname):
+                state, msg = "fail", f"切换到分卷「{vname}」失败"
+            else:
+                if needs_switch:
+                    current_vol_selected = vname
+                    await page.wait_for_timeout(1200)
+                in_flight = ch
+                state, msg = await _find_and_delete_row_in_current_volume(page, iid, title)
+                in_flight = None
+
+            if state == "ok":
+                attempted_ok.append(ch)
+                consec_fail = 0
+                logger.info(f"  ✓ 接口确认已删除: {title}")
+            elif state == "unconfirmed":
+                attempted_unconfirmed.append(ch)
+                consec_fail = 0
+                logger.warning(f"  ? 暂未收到接口确认（待批末对账）: {title} -> {msg}")
+            else:
+                failed.append((ch, msg))
+                consec_fail += 1
+                logger.error(f"  ✗ 删除失败: {title} -> {msg}")
+                if consec_fail >= failure_limit:
+                    stop_reason = f"连续失败 {failure_limit} 次，自动熔断停止。"
+                    logger.error(stop_reason)
+                    break
+
+            if progress_cb:
+                try:
+                    progress_cb(idx, total)
+                except Exception:
+                    pass
+
+            if delay > 0 and idx < total:
+                if cancel_check and cancel_check():
+                    logger.info("用户取消批量删除，已安全停止。")
+                    cancelled = True
+                    break
+                await page.wait_for_timeout(int(delay * 1000))
+    except DeleteTargetDriftError as exc:
+        failed.append((ch, str(exc)))
+        stop_reason = f"已停止删除：{exc}"
+        logger.error(stop_reason)
+    except Exception as exc:
+        # 点击确认后也可能超时，不能把这章武断算成失败。切卷、等待期间
+        # 的异常则不应把尚未点击的下一章纳入对账。
+        if in_flight is not None:
+            attempted_unconfirmed.append(in_flight)
+        detail = (str(exc).strip() or "浏览器未响应").splitlines()[0]
+        stop_reason = f"处理「{ch['title']}」时中断，已停止删除。请核对后台后再重试（{detail}）"
+        logger.error(stop_reason)
 
     # 批末按 item_id 重新拉取平台章节列表对账
     after_items = after_volumes = None
@@ -1205,12 +1226,24 @@ async def delete_chapters_on_manage_page(
         "target_volume_id": target_vol_id,
         "target_volume_name": (target_vol.get("volume_name") if target_vol else None),
         "matched": targets,
+        "stop_reason": stop_reason,
+        "unprocessed": total - len(attempted_ok) - len(attempted_unconfirmed) - len(failed),
         "deleted": rec["deleted"],
         "failed": rec["failed"],
         "unconfirmed": rec["unconfirmed"],
         "reconcile_error": rec["reconcile_error"],
         "cancelled": cancelled or bool(cancel_check and cancel_check()),
     }
+
+
+def deletion_summary(result):
+    counts = (("确认已删除", len(result["deleted"])), ("失败", len(result["failed"])),
+              ("未确认", len(result["unconfirmed"])), ("未处理", result.get("unprocessed", 0)))
+    lines = ["，".join(f"{label} {n} 章" for label, n in counts if n) or "未匹配到章节"]
+    for key in ("stop_reason", "reconcile_error"):
+        if result.get(key):
+            lines.append("⚠ " + result[key])
+    return "\n".join(lines)
 
 
 async def run_create_volumes_session(
@@ -1330,12 +1363,19 @@ def check_platform_continuity(items: list[dict]) -> tuple[int, list[str]]:
     rep = audit_chapter_positions(items)
     if rep.get("pending_bad"):
         issues.append(f"平台未公开段有 {len(rep['pending_bad'])} 章位置与章号错位")
-    if rep.get("misplaced_pub"):
-        nums = [m.get("num") for m in rep["misplaced_pub"] if m.get("num") is not None]
+    # 体检会把可改写的驳回章也列入 misplaced_pub。续发按实际状态提示，
+    # 避免把未公开的驳回章说成已发布，或重复报告同一章。
+    published = [row for row in rep["misplaced_pub"] if not row.get("review_failed")]
+    if published:
+        nums = [row["num"] for row in published]
         issues.append(
-            f"平台已发布段有 {len(rep['misplaced_pub'])} 章位置错位"
-            + (f"（章号 {compress_chapter_nums(nums)}）" if nums else "")
+            f"平台已发布段有 {len(published)} 章位置错位（章号 {compress_chapter_nums(nums)}）"
         )
+    for key, label in (("reviewing", "审核中"), ("rejected", "审核未通过")):
+        wrong = [row for row in rep[key] if row["wrong"]]
+        if wrong:
+            first = wrong[0]
+            issues.append(f"{label}的章节有 {len(wrong)} 章错位，位置 {first['index']} 是「{first['title']}」")
     if rep.get("order_break"):
         ob = rep["order_break"]
         issues.append(f"平台读者顺序在位置 {ob['at']} 断裂（影响 {ob['affected']} 章）")
@@ -1405,9 +1445,9 @@ def select_next_local_chapters(
         if cnum > platform_max_num:
             pending.append((idx, cnum))
 
-    if unnumbered and pending:
+    if unnumbered:
         names = "、".join(unnumbered[:5])
-        raise ValueError(f"本地目录存在无法解析章号的文件（{names}），为防错序已中止")
+        raise ValueError(f"本地目录存在无法解析章号的文件（{names}），请在文件名或首行标题中补全章号后重试")
 
     if not pending:
         return [], [], 0
@@ -1501,6 +1541,7 @@ async def run_local_schedule_once(
         page = await context.new_page()
         try:
             items, _seed, _vols = await fetch_chapter_items(page, book_id)
+            _require_full_inventory(items, _vols)
             max_num, plat_issues = check_platform_continuity(items)
             if plat_issues:
                 raise RuntimeError(
