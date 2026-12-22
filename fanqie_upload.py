@@ -4864,18 +4864,26 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
         daily_limit = False
         this_draft_id = None
         try:
+            can_rename_default = None
+            if success > 0:
+                can_rename_default = False
+            elif inventory is not None and known_vols:
+                from fanqie_ext import is_confirmed_empty_book
+                can_rename_default = is_confirmed_empty_book(inventory, known_vols)
             if is_draft:
                 ok, this_draft_id, err = await draft_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     max_retries=max_retries, skip_first_goto=(i == 0 and on_editor),
-                    err_tag=err_tag_fn(i), target_volume=tvol)
+                    err_tag=err_tag_fn(i), target_volume=tvol,
+                    book_id=book_id, allow_default_rename=can_rename_default)
             else:
                 ok, err = await publish_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     schedule=schedule[i] if schedule else None,
                     use_ai=use_ai, max_retries=max_retries,
                     skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i),
-                    target_volume=tvol)
+                    target_volume=tvol,
+                    book_id=book_id, allow_default_rename=can_rename_default)
             if not ok:
                 # 重试与失败截图都在原语里做过了，这里只记账
                 fail_list.append((f"{num_str}{title}", err))
@@ -5579,12 +5587,27 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         logger.info("=" * 40)
 
 
+async def _prepare_new_chapter_page(page, new_chapter_url, *, skip_goto=False,
+                                    target_volume=None, book_id=None,
+                                    allow_default_rename=None):
+    """导航到干净的新建章节页并在需要时确认/切换所属分卷。"""
+    if not skip_goto:
+        await page.goto(new_chapter_url)
+        await wait_for_editor_ready(page)
+    if target_volume:
+        from fanqie_ext import ensure_editor_volume
+        await ensure_editor_volume(
+            page, target_volume,
+            book_id=book_id, allow_default_rename=allow_default_rename)
+
+
 # ---------------------------------------------------------------------------
 # 发布单章（CLI / GUI / tools 共用）
 # ---------------------------------------------------------------------------
 async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content,
                               *, schedule=None, use_ai=False, max_retries=2,
-                              skip_first_goto=False, err_tag=None, target_volume=None):
+                              skip_first_goto=False, err_tag=None, target_volume=None,
+                              book_id=None, allow_default_rename=None):
     """新建并发布单章（schedule=(日期,时间) 走定时发布，否则立即发布）。
 
     与 edit_one_chapter 对称的原语: 一个负责"改已有章"，一个负责"发新章"，
@@ -5601,12 +5624,9 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
     for attempt in range(1, max_retries + 2):
         try:
             # 首章首次可复用当前页面，其余情况都要导航到干净的新建页
-            if not (skip_first_goto and attempt == 1):
-                await page.goto(new_chapter_url)
-                await wait_for_editor_ready(page)
-            if target_volume:
-                from fanqie_ext import ensure_editor_volume
-                await ensure_editor_volume(page, target_volume)
+            await _prepare_new_chapter_page(
+                page, new_chapter_url, skip_goto=(skip_first_goto and attempt == 1),
+                target_volume=target_volume, book_id=book_id, allow_default_rename=allow_default_rename)
             await fill_chapter(page, chapter_num, title, content)
             if schedule:
                 date_str, time_str = schedule
@@ -5627,7 +5647,7 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
 
 async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
                             *, max_retries=2, skip_first_goto=False, err_tag=None,
-                            target_volume=None):
+                            target_volume=None, book_id=None, allow_default_rename=None):
     """存草稿单章。返回 (是否成功, 草稿ID或None, 最后错误)。
 
     **同一章要连存两次**: 番茄会把连续两次"新建章存草稿"并到同一个草稿槽
@@ -5641,12 +5661,10 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
     last_err = ""
     for attempt in range(1, max_retries + 2):
         try:
-            if not (skip_first_goto and attempt == 1):
-                await page.goto(new_chapter_url)
-                await wait_for_editor_ready(page)
-            if target_volume:
-                from fanqie_ext import ensure_editor_volume
-                await ensure_editor_volume(page, target_volume)
+            skip = skip_first_goto and attempt == 1
+            await _prepare_new_chapter_page(
+                page, new_chapter_url, skip_goto=skip,
+                target_volume=target_volume, book_id=book_id, allow_default_rename=allow_default_rename)
             await fill_chapter(page, chapter_num, title, content)
             await save_draft(page)
             # 第二次: 占满本章自己的槽（见上）
@@ -6880,19 +6898,38 @@ async def cmd_create_volumes_cli(args):
         args.book_id, vol_names, dry_run=(not args.run), headless=headless)
     for line in volume_result_lines(res):
         logger.info(line)
-    if not args.run and res["to_create"]:
-        logger.info("当前为预览模式。加 --run 仅新建第一个缺卷。")
+    if not args.run and (res.get("to_rename") or res.get("to_create")):
+        if res.get("to_rename"):
+            old_name, new_name = res["to_rename"][0]
+            logger.info(f"当前为预览模式。加 --run 将先原地改名「{old_name} → {new_name}」。")
+        else:
+            logger.info("当前为预览模式。加 --run 仅新建第一个缺卷。")
 
 
 def volume_result_lines(res):
     lines = ["平台现有分卷：" + ("、".join(res["after"]) or "无")]
-    if res["created"]:
-        lines.append("已核实新建分卷：" + "、".join(res["created"]))
-    missing = res["to_create"][len(res["created"]):]
+    renamed = res.get("renamed") or []
+    to_rename = res.get("to_rename") or []
+    if renamed:
+        lines.append("已核实改名分卷：" + "、".join(f"{old} → {new}" for old, new in renamed))
+    pending_rename = to_rename[len(renamed):]
+    if pending_rename:
+        lines.append("待改名分卷：" + "、".join(f"{old} → {new}" for old, new in pending_rename))
+    created = res.get("created") or []
+    if created:
+        lines.append("已核实新建分卷：" + "、".join(created))
+    missing = (res.get("to_create") or [])[len(created):]
     if missing:
         lines.append("待新建分卷：" + "、".join(missing))
-        lines.append(f"每次只补一个缺卷，下一卷为「{missing[0]}」。")
-    elif not res["created"]:
+    if pending_rename:
+        old_name, new_name = pending_rename[0]
+        lines.append(f"每次只处理一个分卷，下一步将改名「{old_name} → {new_name}」。")
+    elif missing:
+        if renamed:
+            lines.append(f"因平台仅允许 1 个空卷，请先为当前卷添加章节，再新建下一卷「{missing[0]}」。")
+        else:
+            lines.append(f"每次只补一个缺卷，下一卷为「{missing[0]}」。")
+    elif not renamed and not created:
         lines.append("输入的分卷均已存在。")
     return lines
 
