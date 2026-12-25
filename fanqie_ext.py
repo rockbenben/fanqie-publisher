@@ -62,6 +62,10 @@ class DeleteTargetDriftError(RuntimeError):
     """用户预览确认后、真正执行前，平台待删章节清单发生变化时抛出。"""
 
 
+class VolumeGuardError(RuntimeError):
+    """分卷改名安全校验失败（原卷 ID/序号缺失或冲突、保存后 ID 不一致等），禁止重试继续发布。"""
+
+
 def _parse_cn_or_int(token: str) -> int | None:
     """将阿拉伯数字或中文数字转为正整数。"""
     token = (token or "").strip()
@@ -248,6 +252,56 @@ def is_confirmed_empty_book(items, volumes) -> bool:
     return len(covered) == len(volumes)
 
 
+def _parse_positive_int(val) -> int | None:
+    """将正整数或纯数字字符串解析为正整数，排除 bool 和非正值。"""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    s = str(val).strip()
+    if s.isdigit():
+        num = int(s)
+        return num if num > 0 else None
+    return None
+
+
+def _resolve_existing_volume_ordinal(
+    existing_name: str,
+    vol_meta: dict | None = None,
+) -> tuple[int | None, str | None]:
+    """综合界面分卷名与平台分卷元数据核对原卷序号，返回 (序号或None, 冲突原因或None)。"""
+    ui_ord = extract_prefix_volume_ordinal(existing_name)
+    ords = [ui_ord] if ui_ord is not None else []
+    if vol_meta is not None:
+        api_ord = _parse_positive_int(vol_meta.get("index"))
+        api_name_ord = extract_prefix_volume_ordinal(vol_meta.get("volume_name") or "")
+        for v in (api_ord, api_name_ord):
+            if v is not None:
+                ords.append(v)
+    unique_ords = set(ords)
+    if len(unique_ords) > 1:
+        return None, "原默认分卷序号信息冲突，已停止自动改名，请刷新后台核对后再操作。"
+    return (next(iter(unique_ords)) if unique_ords else None), None
+
+
+def _require_default_rename_source(existing_name: str, pre_vols: list[dict] | None) -> str:
+    """在执行默认卷原地改名前，强制核实唯一原卷 ID 与首卷序号，缺失或冲突时抛出 VolumeGuardError。"""
+    if not pre_vols or len(pre_vols) != 1:
+        raise VolumeGuardError("无法确认原默认分卷信息，已停止自动改名，请刷新后台核对后再操作。")
+    vol0 = pre_vols[0]
+    vid = str(vol0.get("volume_id") or "").strip()
+    if not vid:
+        raise VolumeGuardError("无法确认原默认分卷 ID，已停止自动改名，请刷新后台核对后再操作。")
+    ord_val, conflict = _resolve_existing_volume_ordinal(existing_name, vol0)
+    if conflict:
+        raise VolumeGuardError(conflict)
+    if ord_val is None:
+        raise VolumeGuardError("平台未返回默认分卷序号，无法确认其为首卷，已停止自动改名，请刷新后台核对后再操作。")
+    if ord_val != 1:
+        raise VolumeGuardError(f"当前默认分卷为第 {ord_val} 卷而非首卷，已禁止自动改名，请核对后台分卷。")
+    return vid
+
+
 def _can_rename_default_volume(
     existing: list[str],
     target: str,
@@ -255,8 +309,14 @@ def _can_rename_default_volume(
     allow_default_rename: bool,
     has_prior_actions: bool,
     reserved_indices: set[int],
+    existing_volumes: list[dict] | None = None,
 ) -> bool:
-    """严格判定是否允许把唯一默认占位首卷原地改名为 target。"""
+    """严格判定是否允许把唯一默认占位首卷原地改名为 target。
+
+    同时核对原卷序号：
+      - 原卷明确为第 2 卷或更后时禁止改名；
+      - 界面仅显示「默认」时必须通过平台返回的卷序号确认为第 1 卷，缺失或冲突时停止改名。
+    """
     if not allow_default_rename or has_prior_actions:
         return False
     if len(existing) != 1 or 0 in reserved_indices:
@@ -266,12 +326,31 @@ def _can_rename_default_volume(
     if extract_volume_ordinal(target) is not None:
         return False
     target_ord = extract_prefix_volume_ordinal(target)
-    return target_ord is None or target_ord == 1
+    if target_ord is not None and target_ord != 1:
+        return False
+
+    vol_meta: dict | None = None
+    if existing_volumes is not None:
+        if len(existing_volumes) != 1:
+            raise VolumeGuardError("平台分卷数量与界面不一致，已停止自动改名，请刷新后台核对后再操作。")
+        vol_meta = existing_volumes[0]
+
+    ord_val, conflict = _resolve_existing_volume_ordinal(existing[0], vol_meta)
+    if conflict:
+        raise VolumeGuardError(conflict)
+    if ord_val is None:
+        if existing_volumes is not None:
+            raise VolumeGuardError("平台未返回默认分卷序号，无法确认其为首卷，已停止自动改名，请刷新后台核对后再操作。")
+        return False
+    return ord_val == 1
 
 
 def _needs_default_volume_check(existing: list[str], targets: list[str]) -> bool:
-    """判断当前输入是否存在触发「唯一默认首卷原地改名」的候选，需可靠确认是否零章节。"""
+    """判断当前输入是否存在触发「唯一默认首卷原地改名」的候选，需可靠确认是否零章节及首卷信息。"""
     if len(existing) != 1 or not is_default_volume_name(existing[0]):
+        return False
+    ex_ord = extract_prefix_volume_ordinal(existing[0])
+    if ex_ord is not None and ex_ord != 1:
         return False
     if any(volume_names_match(existing[0], t) for t in targets):
         return False
@@ -288,12 +367,13 @@ def plan_volume_actions(
     targets: list[str],
     *,
     allow_default_rename: bool = False,
+    existing_volumes: list[dict] | None = None,
 ) -> dict:
     """统一规划分卷操作，明确区分保留（matched）、改名（to_rename）和新建（to_create）。
 
     规则：
       1. 先为所有明确匹配的目标保留原卷，防止后续目标误改已匹配分卷或来回改名；
-      2. 仅当可靠确认零章节（allow_default_rename=True）、平台仅有一个默认占位卷、
+      2. 仅当可靠确认零章节（allow_default_rename=True）、平台仅有一个默认占位首卷、
          目标是首卷且原卷未被其他目标使用时，才规划原地改名；
       3. 拒绝同名异卷、同卷异名、超长卷名和无法确认的卷号。
     """
@@ -334,11 +414,11 @@ def plan_volume_actions(
             allow_default_rename=allow_default_rename,
             has_prior_actions=bool(matched or to_rename or to_create),
             reserved_indices=reserved_indices,
+            existing_volumes=existing_volumes,
         ):
             old_name = existing[0]
             to_rename.append({"index": 0, "old": old_name, "new": target})
-            if (extract_prefix_volume_ordinal(target) is None
-                    and extract_prefix_volume_ordinal(old_name) == 1):
+            if extract_prefix_volume_ordinal(target) is None:
                 virtual_names[0] = f"第1卷：{extract_pure_volume_name(target)}"
             else:
                 virtual_names[0] = target
@@ -603,19 +683,23 @@ async def _verify_saved_volume_on_platform(
     target_name: str,
     *,
     did_rename: bool = False,
-    pre_vols: list[dict] | None = None,
+    expected_volume_id: str | None = None,
 ) -> tuple[list[str], dict]:
-    """保存后重新读取平台分卷列表，核实目标分卷已落地（改名时额外核实卷数与原卷 ID）。"""
+    """保存后重新读取平台分卷列表，核实目标分卷已落地（改名时强制核实卷数与原卷 ID）。"""
     from fanqie_upload import fetch_chapter_items
 
     _, _, volumes = await fetch_chapter_items(page, book_id)
     after = [v.get("volume_name") or "" for v in volumes or []]
     resolved = resolve_unique_volume(volumes or [], target_name)
     if did_rename:
+        exp_id = str(expected_volume_id or "").strip()
+        if not exp_id:
+            raise VolumeGuardError("缺少原默认分卷 ID，无法核实改名结果")
         if len(volumes or []) != 1:
-            raise RuntimeError(f"改名后平台分卷数为 {len(volumes or [])}，与预期唯一首卷不符")
-        if pre_vols and str(pre_vols[0].get("volume_id") or "") != str(resolved.get("volume_id") or ""):
-            raise RuntimeError("改名后分卷 ID 与原默认卷不一致")
+            raise VolumeGuardError(f"改名后平台分卷数为 {len(volumes or [])}，与预期唯一首卷不符")
+        actual_id = str(resolved.get("volume_id") or "").strip()
+        if actual_id != exp_id:
+            raise VolumeGuardError(f"改名后分卷 ID（{actual_id or '缺失'}）与原默认卷 ID（{exp_id}）不一致")
     return after, resolved
 
 
@@ -625,14 +709,15 @@ async def ensure_editor_volume(
     *,
     book_id: str | None = None,
     allow_default_rename: bool | None = None,
+    pre_vols: list[dict] | None = None,
 ) -> tuple[bool, bool]:
     """在新建章节编辑器页确保当前所属分卷精确匹配 target_vol_name。
 
     与手动建卷共用 plan_volume_actions 判断：
       - 严格精确匹配（避免把「归途续篇」误当成「归途」）；若列表出现多个同名歧义项则中止；
-      - 仅当可靠确认零章节、仅有一个默认占位卷且目标是首卷时，才原地改名默认卷，
-        保存后重新读取平台状态核实改名结果；
-      - 查询失败或信息不完整时停止改名并提示核对，绝不把查询失败当作零章节。
+      - 仅当可靠确认零章节、仅有一个默认占位首卷且目标是首卷并确认原卷 ID 时，才原地改名默认卷，
+        保存后重新读取平台状态强制核实原卷 ID 与目标卷名；
+      - 查询失败、原卷 ID 缺失、序号冲突或保存后 ID 不一致时立即抛出 VolumeGuardError 停止发布。
     返回 (是否成功, 是否新建/改名了分卷)。
     """
     pure_target = extract_pure_volume_name(target_vol_name)
@@ -676,7 +761,8 @@ async def ensure_editor_volume(
     created = False
     did_rename = False
     rename_old_name = ""
-    pre_vols: list[dict] = []
+    expected_vol_id = ""
+    known_pre_vols: list[dict] | None = list(pre_vols) if pre_vols is not None else None
     names: list[str] = []
 
     async def _abort_if_ambiguous(cur_hits: list[tuple[int, str]]) -> None:
@@ -692,10 +778,11 @@ async def ensure_editor_volume(
 
     if not hits:
         can_rename = allow_default_rename
-        if _needs_default_volume_check(names, [target_vol_name]) and can_rename is None:
+        need_check = _needs_default_volume_check(names, [target_vol_name])
+        if need_check and (can_rename is None or (can_rename is True and known_pre_vols is None)):
             editor_url = getattr(page, "url", "")
             await _close_modal_quietly(modal)
-            can_rename, pre_vols = await _confirm_empty_book_status(page, book_id)
+            can_rename, known_pre_vols = await _confirm_empty_book_status(page, book_id)
             if editor_url:
                 from fanqie_upload import wait_for_editor_ready
                 await page.goto(editor_url)
@@ -707,8 +794,14 @@ async def ensure_editor_volume(
     if not hits:
         try:
             plan = plan_volume_actions(
-                names, [target_vol_name], allow_default_rename=bool(can_rename)
+                names,
+                [target_vol_name],
+                allow_default_rename=bool(can_rename),
+                existing_volumes=known_pre_vols,
             )
+        except VolumeGuardError:
+            await _close_modal_quietly(modal)
+            raise
         except ValueError as exc:
             await _close_modal_quietly(modal)
             raise RuntimeError(str(exc)) from exc
@@ -717,7 +810,15 @@ async def ensure_editor_volume(
             act = plan["to_rename"][0]
             if act["index"] >= len(names) or names[act["index"]] != act["old"]:
                 await _close_modal_quietly(modal)
-                raise RuntimeError(f"默认分卷状态已变化，无法安全改名「{act['old']} → {act['new']}」")
+                raise VolumeGuardError(f"默认分卷状态已变化，无法安全改名「{act['old']} → {act['new']}」")
+            try:
+                expected_vol_id = _require_default_rename_source(act["old"], known_pre_vols)
+            except VolumeGuardError:
+                await _close_modal_quietly(modal)
+                raise
+            if not book_id:
+                await _close_modal_quietly(modal)
+                raise VolumeGuardError("缺少作品 ID，保存后无法复核原卷 ID，已禁止自动改名默认分卷。")
             rename_old_name = act["old"]
             logger.info(f"  检测到零章新书默认分卷，原地改名：{act['old']} → {act['new']}")
             items = modal.locator(".editor-volume-list-item-normal")
@@ -735,7 +836,8 @@ async def ensure_editor_volume(
         hits = await _find_matching_items()
         if len(hits) != 1 or (did_rename and len(names) != 1):
             await _close_modal_quietly(modal)
-            raise RuntimeError(f"新建/改名分卷「{pure_target}」后未能唯一确认该分卷（命中 {len(hits)} 项）")
+            err_cls = VolumeGuardError if did_rename else RuntimeError
+            raise err_cls(f"新建/改名分卷「{pure_target}」后未能唯一确认该分卷（命中 {len(hits)} 项）")
 
     idx = hits[0][0]
     item = modal.locator(".editor-volume-list-item-normal").nth(idx)
@@ -749,19 +851,20 @@ async def ensure_editor_volume(
 
     new_text = (await vol_label.inner_text()).strip()
     if normalize_full_volume_name(new_text) != normalize_full_volume_name(hits[0][1]):
-        raise RuntimeError(f"切换分卷未生效：期望「{hits[0][1]}」，实际「{new_text}」")
+        err_cls = VolumeGuardError if did_rename else RuntimeError
+        raise err_cls(f"切换分卷未生效：期望「{hits[0][1]}」，实际「{new_text}」")
 
-    if did_rename and book_id:
+    if did_rename:
         from fanqie_upload import wait_for_editor_ready
         editor_url = getattr(page, "url", "")
         try:
             _, resolved = await _verify_saved_volume_on_platform(
-                page, book_id, target_vol_name, did_rename=True, pre_vols=pre_vols
+                page, book_id, target_vol_name, did_rename=True, expected_volume_id=expected_vol_id
             )
             new_text = resolved.get("volume_name") or new_text
         except Exception as exc:
-            raise RuntimeError(
-                f"未确认分卷改名「{rename_old_name} → {target_vol_name}」已保存，请刷新后台核对后再操作。"
+            raise VolumeGuardError(
+                f"未确认分卷改名「{rename_old_name} → {target_vol_name}」已保存（{exc}），请刷新后台核对后再操作。"
             ) from exc
         if editor_url:
             await page.goto(editor_url)
@@ -803,7 +906,7 @@ async def create_volumes_on_manage_page(
 
     existing = await _open_manage_modal()
     allow_default_rename = False
-    pre_vols: list[dict] = []
+    pre_vols: list[dict] | None = None
     modal_open = True
 
     if _needs_default_volume_check(existing, clean_targets):
@@ -814,7 +917,12 @@ async def create_volumes_on_manage_page(
             existing = await _open_manage_modal()
             modal_open = True
 
-    plan = plan_volume_actions(existing, clean_targets, allow_default_rename=allow_default_rename)
+    plan = plan_volume_actions(
+        existing,
+        clean_targets,
+        allow_default_rename=allow_default_rename,
+        existing_volumes=pre_vols,
+    )
     to_rename_pairs = [(item["old"], item["new"]) for item in plan["to_rename"]]
     to_create = list(plan["to_create"])
 
@@ -831,11 +939,17 @@ async def create_volumes_on_manage_page(
         }
 
     did_rename = bool(plan["to_rename"])
+    expected_vol_id = ""
     if did_rename:
         act = plan["to_rename"][0]
         if act["index"] >= len(existing) or existing[act["index"]] != act["old"]:
             await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
-            raise RuntimeError(f"默认分卷状态已变化，无法安全改名「{act['old']} → {act['new']}」")
+            raise VolumeGuardError(f"默认分卷状态已变化，无法安全改名「{act['old']} → {act['new']}」")
+        try:
+            expected_vol_id = _require_default_rename_source(act["old"], pre_vols)
+        except VolumeGuardError:
+            await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
+            raise
         action_target = act["new"]
         old_name = act["old"]
         pure_name = extract_pure_volume_name(action_target)
@@ -862,11 +976,11 @@ async def create_volumes_on_manage_page(
     try:
         await modal.wait_for(state="hidden", timeout=10000)
         after, resolved = await _verify_saved_volume_on_platform(
-            page, book_id, action_target, did_rename=did_rename, pre_vols=pre_vols
+            page, book_id, action_target, did_rename=did_rename, expected_volume_id=expected_vol_id
         )
     except Exception as exc:
         label = f"{old_name} → {action_target}" if did_rename else action_target
-        raise RuntimeError(f"未确认分卷「{label}」已保存，请刷新后台核对后再操作。") from exc
+        raise RuntimeError(f"未确认分卷「{label}」已保存（{exc}），请刷新后台核对后再操作。") from exc
 
     resolved_name = resolved.get("volume_name") or action_target
     return {
