@@ -30,6 +30,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -38,6 +39,55 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import logging
 from logging.handlers import RotatingFileHandler
+
+# ---------------------------------------------------------------------------
+# 运行目录：源码跑在仓库里，打成 exe 后登录态/配置必须写在 exe 旁边。
+# Playwright 在 import 时就会读 PLAYWRIGHT_BROWSERS_PATH，所以这两件事
+# 必须发生在下面那句 playwright import 之前。2026-12-26：便携包要能拷到
+# 没装 Python 的电脑上直接开，路径一旦还指向 _MEIPASS 临时目录，关掉
+# 程序登录态就丢了。
+# ---------------------------------------------------------------------------
+def is_frozen() -> bool:
+    """是否跑在 PyInstaller 打出来的 exe 里。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> Path:
+    """可写目录：exe 所在文件夹，或源码仓库根。
+
+    登录态、config.json、日志、默认 chapters/ 都落这里。onefile 模式下
+    __file__ 指向每次启动都会变的解压临时目录，写进去等于没保存。
+    """
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def resource_dir() -> Path:
+    """只读资源目录：PyInstaller 6 的 onedir 把依赖放在 _MEIPASS（_internal）。"""
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return app_dir()
+    return Path(__file__).resolve().parent
+
+
+def setup_frozen_runtime() -> None:
+    """冻结运行时：让 Playwright 找到便携包里自带的 Chromium。
+
+    打包脚本把内核拷到 exe 旁边的 ms-playwright/。不设这个环境变量的话，
+    Playwright 仍去 %LOCALAPPDATA%\\ms-playwright 找，换一台没装过
+    Playwright 的电脑就会报 Executable doesn't exist。
+    """
+    if not is_frozen():
+        return
+    bundled = app_dir() / "ms-playwright"
+    if bundled.is_dir():
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(bundled))
+
+
+setup_frozen_runtime()
 
 try:
     from playwright.async_api import async_playwright, TimeoutError as PWTimeout
@@ -53,11 +103,20 @@ except ImportError:
 BASE_URL = "https://fanqienovel.com"
 ZONE_URL = f"{BASE_URL}/writer/zone/"
 
-# 持久化文件（与脚本同目录）
-SCRIPT_DIR = Path(__file__).parent
+# 持久化文件（源码=仓库根；exe=exe 旁边。见 app_dir()）
+SCRIPT_DIR = app_dir()
+RESOURCE_DIR = resource_dir()
 AUTH_FILE = SCRIPT_DIR / ".auth_state.json"
 GUI_STATE_FILE = SCRIPT_DIR / ".gui_state.json"
 CONFIG_FILE = SCRIPT_DIR / "config.json"
+
+# GUI 窗口版 exe 没有控制台；重排/装内核这些子进程必须走旁边的 CLI exe，
+# 否则 stdout 管道接不上，界面会一直停在「正在预览」。名字只写这一处。
+FROZEN_CLI_STEM = "fanqie-cli"
+INSTALL_BROWSER_FLAG = "--install-browser"
+# 工具目录名 → 主 CLI 子命令。冻结后没有独立 .py 可跑，GUI 改走子命令。
+_TOOL_CLI_CMD = {"remap": "remap", "clean_drafts": "clean-drafts",
+                 "keep_ahead": "keep-ahead"}
 
 # 原子写时换名被占用的重试次数。
 # Windows 上 rename 会被实时扫描/索引器短暂挡住（WinError 5 拒绝访问），
@@ -6365,6 +6424,89 @@ async def _auto_continue_plan(book_id, parsed, files, per_day, pub_time,
 _TOOL_CACHE: dict = {}
 
 
+def tool_module_path(name: str) -> Path:
+    """定位 tools/<name>/<name>.py。
+
+    便携包会把 tools/ 再拷一份到 exe 旁边：工具的 --daily 日志写在
+    Path(__file__).parent / "logs"，若只从 _internal 加载，日志会掉进
+    依赖目录，用户找不到。exe 旁边那份优先。
+    """
+    for root in (SCRIPT_DIR, RESOURCE_DIR):
+        path = root / "tools" / name / f"{name}.py"
+        if path.is_file():
+            return path
+    return SCRIPT_DIR / "tools" / name / f"{name}.py"
+
+
+def frozen_cli_executable() -> Path:
+    """窗口版 exe 旁边的控制台入口。"""
+    suffix = ".exe" if sys.platform == "win32" else ""
+    return SCRIPT_DIR / (FROZEN_CLI_STEM + suffix)
+
+
+def runtime_executable() -> str:
+    """拉起子进程时用的可执行文件。
+
+    源码运行就是当前 Python。冻结后 GUI 是无窗口子系统，stdout 默认是
+    None，必须改走 fanqie-cli.exe，管道才能收到重排进度。
+    """
+    if is_frozen():
+        cli = frozen_cli_executable()
+        if cli.is_file():
+            return str(cli)
+        return sys.executable
+    return sys.executable
+
+
+def tool_subprocess_argv(name: str) -> list:
+    """GUI 拉起重排等长任务时用的命令前缀。
+
+    源码：python -u tools/<name>/<name>.py（-u 关掉管道块缓冲，进度才能实时到）。
+    冻结：没有独立解释器，改走同一套 CLI 子命令；无缓冲改靠环境变量
+    PYTHONUNBUFFERED=1（argparse 不认 -u）。
+    """
+    if is_frozen():
+        cmd = _TOOL_CLI_CMD.get(name, name)
+        return [runtime_executable(), cmd]
+    return [sys.executable, "-u", str(tool_module_path(name))]
+
+
+def playwright_install_argv() -> list:
+    """一键补装 Chromium 的命令。冻结后 python -m playwright 不存在。"""
+    if is_frozen():
+        return [runtime_executable(), INSTALL_BROWSER_FLAG]
+    return [sys.executable, "-m", "playwright", "install", "chromium"]
+
+
+def subprocess_kwargs() -> dict:
+    """Windows 冻结运行时隐藏子进程的黑窗口。
+
+    不设 CREATE_NO_WINDOW 的话，点「章节重排」会闪一个控制台，
+    便携包用户会以为程序在报错。
+    """
+    if sys.platform == "win32" and is_frozen():
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW",
+                                        0x08000000)}
+    return {}
+
+
+def install_playwright_chromium() -> int:
+    """给冻结后的 --install-browser 用：走 Playwright 自己的安装入口。"""
+    import runpy
+    old = sys.argv
+    try:
+        sys.argv = ["playwright", "install", "chromium"]
+        runpy.run_module("playwright", run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) else 1
+    finally:
+        sys.argv = old
+
+
 def _load_tool_module(name):
     """按路径加载 tools/<name>/<name>.py，同名只加载一次。
 
@@ -6378,7 +6520,7 @@ def _load_tool_module(name):
     if name in _TOOL_CACHE:
         return _TOOL_CACHE[name]
     import importlib.util
-    path = SCRIPT_DIR / "tools" / name / f"{name}.py"
+    path = tool_module_path(name)
     spec = importlib.util.spec_from_file_location(f"_tool_{name}", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

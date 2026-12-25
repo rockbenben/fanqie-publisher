@@ -104,7 +104,7 @@ for s in login books upload remap audit clean-drafts reschedule; do
 done
 
 # 4. pyflakes：不要真错误（未用导入、未定义名字、拼错的变量）
-python -m pyflakes fanqie_gui.py fanqie_upload.py tools/*/*.py tests/*.py
+python -m pyflakes fanqie_gui.py fanqie_upload.py fanqie_app.py build_exe.py tools/*/*.py tests/*.py
 ```
 
 **改动核心逻辑后整目录跑一遍确认全绿。** 尤其是发布路径——上面第 2 条防线全靠测试守着。

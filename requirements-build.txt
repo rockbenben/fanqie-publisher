@@ -1,0 +1,3 @@
+# 仅打包 exe 时需要；日常运行和 CI 回归不装这些。
+-r requirements.txt
+pyinstaller>=6.0

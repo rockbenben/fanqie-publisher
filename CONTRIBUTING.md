@@ -6,9 +6,14 @@
 fanqie/
 ├── fanqie_gui.py       # GUI 界面（主入口）
 ├── fanqie_upload.py    # 核心上传逻辑（也支持命令行）
+├── fanqie_app.py       # 便携 exe 的统一入口（无参数开 GUI，有参数走 CLI）
+├── fanqie.spec         # PyInstaller 规格（窗口版 + 命令行版）
+├── build_exe.py        # 打 Windows 便携包（dist/fanqie/）
+├── build_exe.bat       # 双击打包
 ├── run.bat             # Windows 一键启动（自动装依赖）
 ├── run.sh              # macOS / Linux 启动脚本
 ├── requirements.txt    # Python 依赖
+├── requirements-build.txt  # 仅打包 exe 时需要
 ├── AGENTS.md           # 给 AI 代理看的操作约定（改代码前先读）
 ├── tests/              # 回归测试
 ├── docs/images/        # README 首屏截图（改过界面记得重截）

@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[⬇ 下载 ZIP](https://github.com/rockbenben/fanqie-publisher/archive/refs/heads/main.zip) · [📖 快速开始](#快速开始) —— 需自备 Python 3.10+
+[⬇ 下载 ZIP](https://github.com/rockbenben/fanqie-publisher/archive/refs/heads/main.zip) · [📖 快速开始](#快速开始) —— 源码运行需自备 Python 3.10+；Windows 也可打成免安装便携包
 
 ![界面：选好章节文件夹，排期自动算好，逐章发布并核对](docs/images/screenshot.png)
 
@@ -16,7 +16,7 @@
 | ---- | -------- |
 | 平台 | 仅番茄小说「作家助手」网页版，其他小说平台不支持 |
 | 系统 | Windows / macOS / Linux |
-| 运行环境 | Python 3.10+（Linux 另需 `sudo apt install python3-tk`） |
+| 运行环境 | 源码：Python 3.10+（Linux 另需 `sudo apt install python3-tk`）；Windows 便携包：无需安装 Python |
 | 章节文件 | `.md` / `.txt`，含子文件夹；本级文件在前，再按文件夹名逐个文件夹，每个文件夹内按文件名自然排序 |
 | 章节号识别 | 第X章 / 回 / 节 / 话（中文数字也认）、数字前缀、`chapter-N` |
 | 分卷作品 | 支持，可按卷筛选或「合并所有卷」一次操作全部章节 |
@@ -42,6 +42,15 @@
 首次运行会自动装依赖和浏览器内核，之后直接启动。启动脚本每次都会幂等校验内核，缺失或版本不对会自动补装。
 
 Windows 下环境就绪时**不弹命令行窗口**，只出 GUI；需要装东西时才弹安装进度窗口。排查问题用 `run.bat debug` 保留控制台输出，程序异常退出会自动用记事本打开启动日志。
+
+### Windows 便携包（免安装 Python）
+
+在已装好 Python 的电脑上双击 `build_exe.bat`（或运行 `python build_exe.py`）。完成后得到：
+
+- `dist/fanqie/`：整个文件夹拷到其他 Windows 电脑，双击 `fanqie.exe` 即可用
+- `dist/fanqie-portable.zip`：同上，方便发送
+
+便携包已自带 Python 运行库和 Chromium 内核，目标电脑不用再装 Python、也不用再下浏览器。登录状态和配置写在这个文件夹里；换电脑时把整个文件夹一起拷走。命令行用同目录下的 `fanqie-cli.exe`。
 
 ## 使用指南
 
