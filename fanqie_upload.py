@@ -4865,17 +4865,20 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
         this_draft_id = None
         try:
             can_rename_default = None
+            batch_pre_vols = None
             if success > 0:
                 can_rename_default = False
             elif inventory is not None and known_vols:
                 from fanqie_ext import is_confirmed_empty_book
                 can_rename_default = is_confirmed_empty_book(inventory, known_vols)
+                batch_pre_vols = known_vols
             if is_draft:
                 ok, this_draft_id, err = await draft_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     max_retries=max_retries, skip_first_goto=(i == 0 and on_editor),
                     err_tag=err_tag_fn(i), target_volume=tvol,
-                    book_id=book_id, allow_default_rename=can_rename_default)
+                    book_id=book_id, allow_default_rename=can_rename_default,
+                    pre_vols=batch_pre_vols)
             else:
                 ok, err = await publish_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
@@ -4883,7 +4886,8 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                     use_ai=use_ai, max_retries=max_retries,
                     skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i),
                     target_volume=tvol,
-                    book_id=book_id, allow_default_rename=can_rename_default)
+                    book_id=book_id, allow_default_rename=can_rename_default,
+                    pre_vols=batch_pre_vols)
             if not ok:
                 # 重试与失败截图都在原语里做过了，这里只记账
                 fail_list.append((f"{num_str}{title}", err))
@@ -5589,7 +5593,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
 
 async def _prepare_new_chapter_page(page, new_chapter_url, *, skip_goto=False,
                                     target_volume=None, book_id=None,
-                                    allow_default_rename=None):
+                                    allow_default_rename=None, pre_vols=None):
     """导航到干净的新建章节页并在需要时确认/切换所属分卷。"""
     if not skip_goto:
         await page.goto(new_chapter_url)
@@ -5598,7 +5602,8 @@ async def _prepare_new_chapter_page(page, new_chapter_url, *, skip_goto=False,
         from fanqie_ext import ensure_editor_volume
         await ensure_editor_volume(
             page, target_volume,
-            book_id=book_id, allow_default_rename=allow_default_rename)
+            book_id=book_id, allow_default_rename=allow_default_rename,
+            pre_vols=pre_vols)
 
 
 # ---------------------------------------------------------------------------
@@ -5607,7 +5612,7 @@ async def _prepare_new_chapter_page(page, new_chapter_url, *, skip_goto=False,
 async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content,
                               *, schedule=None, use_ai=False, max_retries=2,
                               skip_first_goto=False, err_tag=None, target_volume=None,
-                              book_id=None, allow_default_rename=None):
+                              book_id=None, allow_default_rename=None, pre_vols=None):
     """新建并发布单章（schedule=(日期,时间) 走定时发布，否则立即发布）。
 
     与 edit_one_chapter 对称的原语: 一个负责"改已有章"，一个负责"发新章"，
@@ -5620,13 +5625,15 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
     # 救回 21 段，**没有一段活到第 4 次**（第1385章 2026-07-24 那次正是第 3 次
     # 成的）。剩下 53 段的终局原因是错别字/重复内容、浏览器已关这类确定性失败，
     # 多试 7 次只是每章白烧 5 分钟。真要调，config.json 的 max_retries 就是旋钮。
+    from fanqie_ext import VolumeGuardError
     last_err = ""
     for attempt in range(1, max_retries + 2):
         try:
             # 首章首次可复用当前页面，其余情况都要导航到干净的新建页
             await _prepare_new_chapter_page(
                 page, new_chapter_url, skip_goto=(skip_first_goto and attempt == 1),
-                target_volume=target_volume, book_id=book_id, allow_default_rename=allow_default_rename)
+                target_volume=target_volume, book_id=book_id,
+                allow_default_rename=allow_default_rename, pre_vols=pre_vols)
             await fill_chapter(page, chapter_num, title, content)
             if schedule:
                 date_str, time_str = schedule
@@ -5639,6 +5646,9 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
             return True, ""
         except DailyLimitReached:
             raise
+        except VolumeGuardError as e:
+            logger.error(f"分卷安全校验未通过，停止本章发布: {e}")
+            return False, str(e)
         except Exception as e:
             last_err = str(e)
             await after_attempt_failed(page, attempt, max_retries, e, err_tag)
@@ -5647,7 +5657,8 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
 
 async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
                             *, max_retries=2, skip_first_goto=False, err_tag=None,
-                            target_volume=None, book_id=None, allow_default_rename=None):
+                            target_volume=None, book_id=None, allow_default_rename=None,
+                            pre_vols=None):
     """存草稿单章。返回 (是否成功, 草稿ID或None, 最后错误)。
 
     **同一章要连存两次**: 番茄会把连续两次"新建章存草稿"并到同一个草稿槽
@@ -5658,13 +5669,15 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
     返回的草稿ID 供调用方做"槽位复用"检测: 两章拿到同一个 draftId 说明先存的
     那章已被覆盖，必须移出成功、记入补传清单，绝不"报存成功却实际丢章"。
     """
+    from fanqie_ext import VolumeGuardError
     last_err = ""
     for attempt in range(1, max_retries + 2):
         try:
             skip = skip_first_goto and attempt == 1
             await _prepare_new_chapter_page(
                 page, new_chapter_url, skip_goto=skip,
-                target_volume=target_volume, book_id=book_id, allow_default_rename=allow_default_rename)
+                target_volume=target_volume, book_id=book_id,
+                allow_default_rename=allow_default_rename, pre_vols=pre_vols)
             await fill_chapter(page, chapter_num, title, content)
             await save_draft(page)
             # 第二次: 占满本章自己的槽（见上）
@@ -5677,6 +5690,9 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
             return True, draft_id, ""
         except DailyLimitReached:
             raise
+        except VolumeGuardError as e:
+            logger.error(f"分卷安全校验未通过，停止本章存草稿: {e}")
+            return False, None, str(e)
         except Exception as e:
             last_err = str(e)
             await after_attempt_failed(page, attempt, max_retries, e, err_tag)

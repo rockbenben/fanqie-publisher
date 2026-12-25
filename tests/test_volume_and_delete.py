@@ -591,13 +591,51 @@ def test_default_volume_rename_plan() -> None:
     p_retry = fe.plan_volume_actions(["第一卷：争命"], ["第一卷：争命"], allow_default_rename=True)
     check("改名后重试直接匹配", p_retry["matched"] == ["第一卷：争命"] and not p_retry["to_rename"] and not p_retry["to_create"])
 
-    # 3. 平台仅显示「默认」、目标为「01_卷一_争命」：仅在确认零章唯一默认首卷时兼容
+    # 3. 原卷序号核对：删卷后唯一剩余卷未必是第一卷；平台仅显示「默认」时须由平台 index 确认为首卷
+    p_vol2_default = fe.plan_volume_actions(["第二卷：默认"], ["归途"], allow_default_rename=True)
+    check("仅剩「第二卷：默认」时禁止改名，归途走新建",
+          p_vol2_default["to_rename"] == [] and p_vol2_default["to_create"] == ["归途"],
+          str(p_vol2_default))
     t_vol1 = fe.volume_target("01_卷一_争命")
     check("01_卷一_争命 规范化为 第1卷：争命", t_vol1 == "第1卷：争命", t_vol1)
-    p_bare = fe.plan_volume_actions(["默认"], [t_vol1], allow_default_rename=True)
-    check("零章唯一默认卷兼容 默认 -> 第1卷：争命",
+    check_raises(
+        "仅剩「第二卷：默认」时目标第1卷报卷号冲突且不改名",
+        ValueError,
+        lambda: fe.plan_volume_actions(["第二卷：默认"], [t_vol1], allow_default_rename=True),
+        "冲突",
+    )
+    bare_vol1_meta = [{"volume_id": "v1", "volume_name": "默认", "index": 1, "item_count": 0}]
+    p_bare = fe.plan_volume_actions(
+        ["默认"], [t_vol1], allow_default_rename=True, existing_volumes=bare_vol1_meta
+    )
+    check("零章唯一默认首卷(index=1)兼容 默认 -> 第1卷：争命",
           p_bare["to_rename"] == [{"index": 0, "old": "默认", "new": "第1卷：争命"}] and not p_bare["to_create"],
           str(p_bare))
+    check_raises(
+        "界面仅显示「默认」且平台缺少 index 时停止改名并提示核对",
+        fe.VolumeGuardError,
+        lambda: fe.plan_volume_actions(
+            ["默认"], [t_vol1], allow_default_rename=True,
+            existing_volumes=[{"volume_id": "v1", "volume_name": "默认", "item_count": 0}],
+        ),
+        "无法确认其为首卷",
+    )
+    p_bare_idx2 = fe.plan_volume_actions(
+        ["默认"], ["归途"], allow_default_rename=True,
+        existing_volumes=[{"volume_id": "v2", "volume_name": "默认", "index": 2, "item_count": 0}],
+    )
+    check("界面仅显示「默认」但平台 index=2 时禁止改名",
+          p_bare_idx2["to_rename"] == [] and p_bare_idx2["to_create"] == ["归途"],
+          str(p_bare_idx2))
+    check_raises(
+        "界面显示「第一卷：默认」但平台 index=2 冲突时停止改名",
+        fe.VolumeGuardError,
+        lambda: fe.plan_volume_actions(
+            ["第一卷：默认"], [t_vol1], allow_default_rename=True,
+            existing_volumes=[{"volume_id": "v2", "volume_name": "默认", "index": 2, "item_count": 0}],
+        ),
+        "冲突",
+    )
     check_raises(
         "非零章时 默认 + 第1卷：争命 仍报卷号冲突",
         ValueError,
@@ -749,9 +787,9 @@ def test_default_volume_rename_plan() -> None:
         ren.assert_not_awaited()
         add.assert_not_awaited()
 
-    # 5d. 管理页：零章新书预览 + 执行改名 + 保存后复核
-    empty_before = ([], "seed", [{"volume_id": "v1", "volume_name": "第一卷：默认", "item_count": 0}])
-    empty_after = ([], "seed", [{"volume_id": "v1", "volume_name": "第一卷：争命", "item_count": 0}])
+    # 5d. 管理页：零章新书预览 + 执行改名 + 保存后复核；以及仅剩「第二卷：默认」不触发改名
+    empty_before = ([], "seed", [{"volume_id": "v1", "volume_name": "第一卷：默认", "index": 1, "item_count": 0}])
+    empty_after = ([], "seed", [{"volume_id": "v1", "volume_name": "第一卷：争命", "index": 1, "item_count": 0}])
     with mock.patch.object(fu, "goto_with_login_retry", return_value=True), \
             mock.patch.object(fu, "fetch_chapter_items", side_effect=[empty_before, empty_before, empty_after]), \
             mock.patch.object(fe, "_rename_volume_in_modal") as ren:
@@ -773,7 +811,17 @@ def test_default_volume_rename_plan() -> None:
               and res["after"] == ["第一卷：争命"],
               str(res))
 
-    # 5e. 编辑器：查询失败停止改名；已有正文不改名；多卷不改名；零章改名后重读平台核实
+    with mock.patch.object(fu, "goto_with_login_retry", return_value=True), \
+            mock.patch.object(fe, "_rename_volume_in_modal") as ren:
+        prev_v2 = asyncio.run(fe.create_volumes_on_manage_page(
+            _make_manage_page(["第二卷：默认"]), "book", ["归途"], dry_run=True
+        ))
+        check("管理页仅剩「第二卷：默认」不触发改名",
+              prev_v2["to_rename"] == [] and prev_v2["to_create"] == ["归途"],
+              str(prev_v2))
+        ren.assert_not_awaited()
+
+    # 5e. 编辑器：查询失败停止改名；已有正文不改名；多卷/非首卷不改名；零章改名后重读平台核实
     ed_fail, _ = _make_editor_page([["第一卷：默认"]], "第一卷：默认")
     with mock.patch.object(fe, "_dismiss_editor_tour"), \
             mock.patch.object(fu, "fetch_chapter_items", side_effect=RuntimeError("timeout")), \
@@ -810,6 +858,20 @@ def test_default_volume_rename_plan() -> None:
         ren.assert_not_awaited()
         add.assert_awaited_once()
 
+    ed_v2, st_v2 = _make_editor_page([["第二卷：默认"], ["第二卷：默认", "第三卷：归途"]], "第三卷：归途")
+    async def _fake_add_v2(*_a, **_kw):
+        st_v2["round"] = 1
+    with mock.patch.object(fe, "_dismiss_editor_tour"), \
+            mock.patch.object(fe, "_rename_volume_in_modal") as ren, \
+            mock.patch.object(fe, "_add_volume_in_modal", side_effect=_fake_add_v2) as add:
+        ok, created = asyncio.run(fe.ensure_editor_volume(
+            ed_v2, "归途", book_id="book", allow_default_rename=True,
+            pre_vols=[{"volume_id": "v2", "volume_name": "第二卷：默认", "index": 2, "item_count": 0}],
+        ))
+        check("编辑器仅剩「第二卷：默认」不误改而走新建", ok and created)
+        ren.assert_not_awaited()
+        add.assert_awaited_once()
+
     ed_zero, st_zero = _make_editor_page([["第一卷：默认"], ["第一卷：争命"]], "第一卷：争命")
     async def _fake_ren(*_a, **_kw):
         st_zero["round"] = 1
@@ -817,13 +879,73 @@ def test_default_volume_rename_plan() -> None:
             mock.patch.object(fu, "fetch_chapter_items", return_value=empty_after) as verify_fetch, \
             mock.patch.object(fu, "wait_for_editor_ready"), \
             mock.patch.object(fe, "_rename_volume_in_modal", side_effect=_fake_ren) as ren:
-        ok, created = asyncio.run(fe.ensure_editor_volume(ed_zero, "第1卷：争命", book_id="book", allow_default_rename=True))
+        ok, created = asyncio.run(fe.ensure_editor_volume(
+            ed_zero, "第1卷：争命", book_id="book", allow_default_rename=True, pre_vols=empty_before[2]
+        ))
         check("编辑器零章新书改名成功并重新读取平台状态核实", ok and created)
         ren.assert_awaited_once()
         verify_fetch.assert_awaited_once()
         # 重试时直接匹配，不再改名
-        ok2, created2 = asyncio.run(fe.ensure_editor_volume(ed_zero, "第1卷：争命", book_id="book", allow_default_rename=True))
+        ok2, created2 = asyncio.run(fe.ensure_editor_volume(
+            ed_zero, "第1卷：争命", book_id="book", allow_default_rename=True, pre_vols=empty_after[2]
+        ))
         check("编辑器改名后重试直接匹配不重复改名", ok2 and not created2 and ren.await_count == 1)
+
+    # 6. 从批量上传入口（run_creation_batch）覆盖原卷 ID 不变 / 缺失 / 变化三种情况
+    parsed_one = [(1, "开篇", "正文" * 600)]
+
+    def _run_batch_case(pre_vol_dict: dict, post_vol_dict: dict | None):
+        page, st = _make_editor_page([["第一卷：默认"], ["第一卷：争命"]], "第一卷：争命")
+        async def _ren(*_a, **_kw):
+            st["round"] = 1
+        fetch_returns = [([], "seed", [pre_vol_dict])]
+        if post_vol_dict is not None:
+            fetch_returns.append(([], "seed", [post_vol_dict]))
+            fetch_returns.append(([], "seed", [post_vol_dict]))
+        with mock.patch.object(fu, "watch_chapter_list_url", return_value=([], lambda: None)), \
+                mock.patch.object(fu, "fetch_chapter_items", side_effect=fetch_returns), \
+                mock.patch.object(fu, "wait_for_editor_ready", new_callable=mock.AsyncMock), \
+                mock.patch.object(fu, "fill_chapter", new_callable=mock.AsyncMock) as fill_ch, \
+                mock.patch.object(fu, "_navigate_to_publish_settings", new_callable=mock.AsyncMock) as nav_pub, \
+                mock.patch.object(fu, "_submit_confirm_publish", new_callable=mock.AsyncMock) as sub_pub, \
+                mock.patch.object(fu, "confirm_chapter_on_platform", new_callable=mock.AsyncMock, return_value=True), \
+                mock.patch.object(fu, "reconcile_batch_auto", new_callable=mock.AsyncMock, return_value=[]), \
+                mock.patch.object(fu, "after_attempt_failed", new_callable=mock.AsyncMock), \
+                mock.patch.object(fe, "_dismiss_editor_tour", new_callable=mock.AsyncMock), \
+                mock.patch.object(fe, "_rename_volume_in_modal", side_effect=_ren) as ren_mock:
+            res = asyncio.run(fu.run_creation_batch(
+                page, parsed_one, "https://fanqienovel.com/main/writer/book/publish",
+                book_id="book", max_retries=2, delay=0, target_volumes=["第1卷：争命"],
+            ))
+            return res, ren_mock.await_count, fill_ch.await_count, nav_pub.await_count, sub_pub.await_count
+
+    # 6a. 原卷 ID 不变（v1 -> v1）：改名核实通过并正常发布
+    (ok_n, fail_n, fails), ren_c, fill_c, nav_c, sub_c = _run_batch_case(
+        {"volume_id": "v1", "volume_name": "第一卷：默认", "index": 1, "item_count": 0},
+        {"volume_id": "v1", "volume_name": "第一卷：争命", "index": 1, "item_count": 0},
+    )
+    check("批量上传原卷 ID 不变(v1->v1)改名核实通过并发布",
+          ok_n == 1 and fail_n == 0 and ren_c == 1 and fill_c == 1 and nav_c == 1 and sub_c == 1,
+          f"ok={ok_n}, fail={fail_n}, ren={ren_c}, fill={fill_c}, fails={fails}")
+
+    # 6b. 原卷 ID 缺失（volume_id=""）：禁止改名且停止本章发布
+    (ok_n, fail_n, fails), ren_c, fill_c, nav_c, sub_c = _run_batch_case(
+        {"volume_id": "", "volume_name": "第一卷：默认", "index": 1, "item_count": 0},
+        None,
+    )
+    check("批量上传原卷 ID 缺失禁止改名并停止发布",
+          ok_n == 0 and fail_n == 1 and ren_c == 0 and fill_c == 0 and sub_c == 0,
+          f"ok={ok_n}, fail={fail_n}, ren={ren_c}, fill={fill_c}, fails={fails}")
+
+    # 6c. 原卷 ID 变化（v1 -> v2）：保存后复核拦截、不重试、停止本章发布
+    (ok_n, fail_n, fails), ren_c, fill_c, nav_c, sub_c = _run_batch_case(
+        {"volume_id": "v1", "volume_name": "第一卷：默认", "index": 1, "item_count": 0},
+        {"volume_id": "v2", "volume_name": "第一卷：争命", "index": 1, "item_count": 0},
+    )
+    check("批量上传保存后原卷 ID 变化(v1->v2)立即停止本章发布且不重试",
+          ok_n == 0 and fail_n == 1 and ren_c == 1 and fill_c == 0 and nav_c == 0 and sub_c == 0
+          and any("不一致" in err for _, err in fails),
+          f"ok={ok_n}, fail={fail_n}, ren={ren_c}, fill={fill_c}, fails={fails}")
 
 
 def main() -> None:
