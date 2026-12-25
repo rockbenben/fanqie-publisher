@@ -4862,7 +4862,9 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
 
         ok = False
         daily_limit = False
+        volume_guard_abort = False
         this_draft_id = None
+        from fanqie_ext import VolumeGuardError
         try:
             can_rename_default = None
             batch_pre_vols = None
@@ -4903,6 +4905,12 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                                "请先核对余量够不够撑到下月（tools/remap 会算）")
             fail_list.append((f"{num_str}{title}", str(e)))
             daily_limit = True
+        except VolumeGuardError as e:
+            # 分卷身份或原卷 ID 校验未通过时，无论发布还是存草稿都必须立刻中止整批：
+            # 否则草稿模式按 consec_fail < 3 继续跑第 2 章时，可能直接命中未核实的卷写入。
+            logger.error(f"  分卷安全校验未通过，中止整批: {e}")
+            fail_list.append((f"{num_str}{title}", str(e)))
+            volume_guard_abort = True
         except Exception as e:
             # 兜底浏览器崩溃/页面被关等意外——原语正常不会漏非上限异常，但它
             # 重试间隔的 wait_for_timeout 在页面已死时就会抛，而这里原先只接
@@ -4924,6 +4932,12 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             failed += rest
             if rest:
                 logger.warning(f"  剩余 {rest} 章未处理（{lab}），已记入清单")
+            _progress(total, total)
+            break
+        elif volume_guard_abort:
+            failed += 1
+            failed += record_rest_unprocessed(
+                fail_list, parsed, i + 1, total, reason="分卷校验未通过，未处理")
             _progress(total, total)
             break
         elif ok:
@@ -5644,11 +5658,8 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
                 await _submit_confirm_publish(page)
                 logger.info("  -> 已发布")
             return True, ""
-        except DailyLimitReached:
+        except (DailyLimitReached, VolumeGuardError):
             raise
-        except VolumeGuardError as e:
-            logger.error(f"分卷安全校验未通过，停止本章发布: {e}")
-            return False, str(e)
         except Exception as e:
             last_err = str(e)
             await after_attempt_failed(page, attempt, max_retries, e, err_tag)
@@ -5688,11 +5699,8 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
             draft_id = _extract_draft_id(page.url)
             logger.info("  -> 已存草稿")
             return True, draft_id, ""
-        except DailyLimitReached:
+        except (DailyLimitReached, VolumeGuardError):
             raise
-        except VolumeGuardError as e:
-            logger.error(f"分卷安全校验未通过，停止本章存草稿: {e}")
-            return False, None, str(e)
         except Exception as e:
             last_err = str(e)
             await after_attempt_failed(page, attempt, max_retries, e, err_tag)

@@ -947,6 +947,107 @@ def test_default_volume_rename_plan() -> None:
           and any("不一致" in err for _, err in fails),
           f"ok={ok_n}, fail={fail_n}, ren={ren_c}, fill={fill_c}, fails={fails}")
 
+    # 6d. 存草稿模式遇到 VolumeGuardError 也必须立刻中止整批，不能继续把第 2 章存进未核实的卷
+    draft_page, draft_st = _make_editor_page([["第一卷：默认"], ["第一卷：争命"]], "第一卷：争命")
+    async def _draft_ren(*_a, **_kw):
+        draft_st["round"] = 1
+    with mock.patch.object(fu, "watch_chapter_list_url", return_value=([], lambda: None)), \
+            mock.patch.object(fu, "fetch_chapter_items", side_effect=[
+                ([], "seed", [{"volume_id": "v1", "volume_name": "第一卷：默认", "index": 1, "item_count": 0}]),
+                ([], "seed", [{"volume_id": "v2", "volume_name": "第一卷：争命", "index": 1, "item_count": 0}]),
+            ]), \
+            mock.patch.object(fu, "wait_for_editor_ready", new_callable=mock.AsyncMock), \
+            mock.patch.object(fu, "fill_chapter", new_callable=mock.AsyncMock) as d_fill, \
+            mock.patch.object(fu, "save_draft", new_callable=mock.AsyncMock) as d_save, \
+            mock.patch.object(fu, "reconcile_batch_auto", new_callable=mock.AsyncMock, return_value=[]), \
+            mock.patch.object(fe, "_dismiss_editor_tour", new_callable=mock.AsyncMock), \
+            mock.patch.object(fe, "_rename_volume_in_modal", side_effect=_draft_ren) as d_ren:
+        d_ok, d_fail, d_fails = asyncio.run(fu.run_creation_batch(
+            draft_page,
+            [(1, "开篇", "正文" * 600), (2, "次章", "正文" * 600)],
+            "https://fanqienovel.com/main/writer/book/publish",
+            book_id="book", is_draft=True, max_retries=2, delay=0,
+            target_volumes=["第1卷：争命", "第1卷：争命"],
+        ))
+    check("存草稿模式遇 VolumeGuardError 立即中止整批且第2章不写入",
+          d_ok == 0 and d_fail == 2 and d_ren.await_count == 1
+          and d_fill.await_count == 0 and d_save.await_count == 0
+          and len(d_fails) == 2 and "未处理" in d_fails[1][1],
+          f"ok={d_ok}, fail={d_fail}, fill={d_fill.await_count}, fails={d_fails}")
+
+    # 7. 无前缀纯卷名「默认 → 争命」全链路一致（编辑器、管理页、resolve_unique_volume 及序号漂移拦截）
+    bare_before = ([], "seed", [{"volume_id": "v1", "volume_name": "默认", "index": 1, "item_count": 0}])
+    bare_after = ([], "seed", [{"volume_id": "v1", "volume_name": "争命", "index": 1, "item_count": 0}])
+    bare_drift = ([], "seed", [{"volume_id": "v1", "volume_name": "争命", "index": 2, "item_count": 0}])
+
+    ed_bare, st_bare = _make_editor_page([["默认"], ["争命"]], "争命")
+    async def _bare_ren(*_a, **_kw):
+        st_bare["round"] = 1
+    with mock.patch.object(fe, "_dismiss_editor_tour", new_callable=mock.AsyncMock), \
+            mock.patch.object(fu, "fetch_chapter_items", return_value=bare_after), \
+            mock.patch.object(fu, "wait_for_editor_ready", new_callable=mock.AsyncMock), \
+            mock.patch.object(fe, "_rename_volume_in_modal", side_effect=_bare_ren):
+        b_ok, b_created = asyncio.run(fe.ensure_editor_volume(
+            ed_bare, "第1卷：争命", book_id="book", allow_default_rename=True, pre_vols=bare_before[2]
+        ))
+    check("编辑器无前缀 默认 -> 争命 (index=1, v1->v1) 改名与复核通过", b_ok and b_created)
+
+    ed_bare_bad, st_bare_bad = _make_editor_page([["默认"], ["争命"]], "争命")
+    async def _bare_ren_bad(*_a, **_kw):
+        st_bare_bad["round"] = 1
+    with mock.patch.object(fe, "_dismiss_editor_tour", new_callable=mock.AsyncMock), \
+            mock.patch.object(fu, "fetch_chapter_items", return_value=bare_drift), \
+            mock.patch.object(fu, "wait_for_editor_ready", new_callable=mock.AsyncMock), \
+            mock.patch.object(fe, "_rename_volume_in_modal", side_effect=_bare_ren_bad):
+        check_raises(
+            "改名后平台 index 漂移为 2 被拦截",
+            fe.VolumeGuardError,
+            lambda: asyncio.run(fe.ensure_editor_volume(
+                ed_bare_bad, "第1卷：争命", book_id="book", allow_default_rename=True, pre_vols=bare_before[2]
+            )),
+            "序号",
+        )
+
+    with mock.patch.object(fu, "goto_with_login_retry", return_value=True), \
+            mock.patch.object(fu, "fetch_chapter_items", side_effect=[bare_before, bare_after]), \
+            mock.patch.object(fe, "_rename_volume_in_modal") as b_m_ren:
+        b_res = asyncio.run(fe.create_volumes_on_manage_page(
+            _make_manage_page(["默认"]), "book", ["01_卷一_争命"], dry_run=False
+        ))
+        b_m_ren.assert_awaited_once()
+        check("管理页无前缀 默认 -> 争命 (index=1, v1->v1) 改名与复核通过",
+              b_res["renamed"] == [("默认", "争命")] and b_res["after"] == ["争命"],
+              str(b_res))
+
+    check("resolve_unique_volume 按 index=1 识别无前缀纯卷名 争命",
+          fe.resolve_unique_volume(bare_after[2], "第1卷：争命")["volume_id"] == "v1")
+    check_raises(
+        "resolve_unique_volume 拒绝 index 不符的无前缀纯卷名",
+        ValueError,
+        lambda: fe.resolve_unique_volume(bare_drift[2], "第1卷：争命"),
+        "未找到",
+    )
+    check_raises(
+        "resolve_unique_volume 拒绝缺少 index 的无前缀纯卷名",
+        ValueError,
+        lambda: fe.resolve_unique_volume([{"volume_id": "v1", "volume_name": "争命"}], "第1卷：争命"),
+        "未找到",
+    )
+
+    # 8. 管理页非空书在校验拦截时不重复打开弹窗
+    with mock.patch.object(fu, "goto_with_login_retry", return_value=True) as goto_mock, \
+            mock.patch.object(fu, "fetch_chapter_items", return_value=non_empty), \
+            mock.patch.object(fe, "_rename_volume_in_modal"):
+        check_raises(
+            "管理页非空书校验拦截且不重复打开弹窗",
+            ValueError,
+            lambda: asyncio.run(fe.create_volumes_on_manage_page(
+                _make_manage_page(["第一卷：默认"]), "book", ["01_卷一_争命"], dry_run=False
+            )),
+            "冲突",
+        )
+        check("管理页非空书拦截仅导航一次", goto_mock.await_count == 1, f"goto={goto_mock.await_count}")
+
 
 def main() -> None:
     test_volume_safety()

@@ -223,7 +223,18 @@ def resolve_unique_volume(vols: list[dict], volume_spec: str) -> dict:
     matches = [v for v in vols if volume_names_match(v.get("volume_name") or "", spec)]
     if matches:
         return _finish(matches, "卷号与卷名")
-    if extract_prefix_volume_ordinal(_LEADING_NUM_RE.sub("", spec)) is not None:
+    spec_prefix_ord = extract_prefix_volume_ordinal(_LEADING_NUM_RE.sub("", spec))
+    if spec_prefix_ord is not None:
+        # 平台仅返回无前缀纯卷名（如「争命」）但带明确 index 时，仅当序号与纯卷名同时吻合才匹配。
+        spec_key = normalize_volume_key(_LEADING_NUM_RE.sub("", spec))
+        bare_hits = [
+            v for v in vols
+            if extract_prefix_volume_ordinal(v.get("volume_name") or "") is None
+            and _parse_positive_int(v.get("index")) == spec_prefix_ord
+            and normalize_volume_key(v.get("volume_name") or "") == spec_key
+        ]
+        if bare_hits:
+            return _finish(bare_hits, "平台序号与卷名")
         raise ValueError(f"未找到完整分卷名「{spec}」，请核对卷号和卷名")
 
     avail = "、".join(v.get("volume_name") or str(v.get("volume_id")) for v in vols)
@@ -685,21 +696,35 @@ async def _verify_saved_volume_on_platform(
     did_rename: bool = False,
     expected_volume_id: str | None = None,
 ) -> tuple[list[str], dict]:
-    """保存后重新读取平台分卷列表，核实目标分卷已落地（改名时强制核实卷数与原卷 ID）。"""
+    """保存后重新读取平台分卷列表，核实目标分卷已落地（改名时强制核实卷数、首卷序号与原卷 ID）。"""
     from fanqie_upload import fetch_chapter_items
 
     _, _, volumes = await fetch_chapter_items(page, book_id)
     after = [v.get("volume_name") or "" for v in volumes or []]
-    resolved = resolve_unique_volume(volumes or [], target_name)
     if did_rename:
         exp_id = str(expected_volume_id or "").strip()
         if not exp_id:
             raise VolumeGuardError("缺少原默认分卷 ID，无法核实改名结果")
         if len(volumes or []) != 1:
             raise VolumeGuardError(f"改名后平台分卷数为 {len(volumes or [])}，与预期唯一首卷不符")
-        actual_id = str(resolved.get("volume_id") or "").strip()
+        vol0 = volumes[0]
+        actual_id = str(vol0.get("volume_id") or "").strip()
         if actual_id != exp_id:
             raise VolumeGuardError(f"改名后分卷 ID（{actual_id or '缺失'}）与原默认卷 ID（{exp_id}）不一致")
+        vname = (vol0.get("volume_name") or "").strip()
+        ord_val, conflict = _resolve_existing_volume_ordinal(vname, vol0)
+        if conflict:
+            raise VolumeGuardError(conflict)
+        if ord_val != 1:
+            raise VolumeGuardError(f"改名后分卷序号为 {ord_val or '缺失'}，与预期首卷不符")
+        bare_first_match = (
+            extract_prefix_volume_ordinal(vname) is None
+            and normalize_volume_key(vname) == normalize_volume_key(target_name)
+        )
+        if not volume_names_match(vname, target_name) and not bare_first_match:
+            raise VolumeGuardError(f"改名后平台分卷名为「{vname or '空'}」，与目标「{target_name}」不符")
+        return after, vol0
+    resolved = resolve_unique_volume(volumes or [], target_name)
     return after, resolved
 
 
@@ -834,6 +859,12 @@ async def ensure_editor_volume(
             )
         created = True
         hits = await _find_matching_items()
+        if did_rename and not hits and len(names) == 1:
+            # 平台若仅渲染无前缀纯卷名（如「默认 → 争命」），原卷已核实为唯一首卷，
+            # 仅当无前缀且纯卷名完全一致时才放行，随后仍由平台重读复核 ID 与 index==1。
+            if (extract_prefix_volume_ordinal(names[0]) is None
+                    and normalize_volume_key(names[0]) == normalize_volume_key(target_vol_name)):
+                hits = [(0, names[0])]
         if len(hits) != 1 or (did_rename and len(names) != 1):
             await _close_modal_quietly(modal)
             err_cls = VolumeGuardError if did_rename else RuntimeError
@@ -913,16 +944,18 @@ async def create_volumes_on_manage_page(
         await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
         modal_open = False
         allow_default_rename, pre_vols = await _confirm_empty_book_status(page, book_id)
-        if not dry_run:
-            existing = await _open_manage_modal()
-            modal_open = True
 
-    plan = plan_volume_actions(
-        existing,
-        clean_targets,
-        allow_default_rename=allow_default_rename,
-        existing_volumes=pre_vols,
-    )
+    try:
+        plan = plan_volume_actions(
+            existing,
+            clean_targets,
+            allow_default_rename=allow_default_rename,
+            existing_volumes=pre_vols,
+        )
+    except Exception:
+        if modal_open:
+            await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
+        raise
     to_rename_pairs = [(item["old"], item["new"]) for item in plan["to_rename"]]
     to_create = list(plan["to_create"])
 
@@ -937,6 +970,32 @@ async def create_volumes_on_manage_page(
             "created": [],
             "after": existing,
         }
+
+    if not modal_open:
+        existing = await _open_manage_modal()
+        modal_open = True
+        try:
+            plan = plan_volume_actions(
+                existing,
+                clean_targets,
+                allow_default_rename=allow_default_rename,
+                existing_volumes=pre_vols,
+            )
+        except Exception:
+            await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
+            raise
+        to_rename_pairs = [(item["old"], item["new"]) for item in plan["to_rename"]]
+        to_create = list(plan["to_create"])
+        if not plan["to_rename"] and not to_create:
+            await _close_modal_quietly(modal, ".chapter-volume-footer-buttons button:has-text('取消')")
+            return {
+                "existing": existing,
+                "to_rename": to_rename_pairs,
+                "renamed": [],
+                "to_create": to_create,
+                "created": [],
+                "after": existing,
+            }
 
     did_rename = bool(plan["to_rename"])
     expected_vol_id = ""
