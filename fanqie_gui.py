@@ -45,6 +45,7 @@ try:
         fetch_draft_list, compress_chapter_nums,
         volume_count,
         log_fail_list, _load_tool_module,
+        is_frozen, tool_subprocess_argv, playwright_install_argv, subprocess_kwargs,
         create_context, save_auth, close_browser_safely, goto_with_login_retry,
         wait_for_editor_ready,
         run_creation_batch, run_edit_batch,
@@ -3152,11 +3153,15 @@ class FanqieGUI:
                 "是否现在自动下载安装？（需要联网，约几十 MB）"):
             self._install_browser_async()
         else:
-            messagebox.showinfo(
-                "手动安装",
-                "你也可以手动在命令行运行：\n"
-                "    python -m playwright install chromium\n\n"
-                "或重新运行 run.bat / run.sh（会自动补装）。")
+            if is_frozen():
+                hint = ("便携包应已自带浏览器内核。若仍提示缺失，请重新解压"
+                        "完整压缩包；或在本目录命令行运行：\n"
+                        "    fanqie-cli.exe --install-browser")
+            else:
+                hint = ("你也可以手动在命令行运行：\n"
+                        "    python -m playwright install chromium\n\n"
+                        "或重新运行 run.bat / run.sh（会自动补装）。")
+            messagebox.showinfo("手动安装", hint)
 
     def _install_browser_async(self):
         self._log("正在下载安装浏览器内核（chromium）…完成前请勿操作。")
@@ -3165,8 +3170,9 @@ class FanqieGUI:
         def work():
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-m", "playwright", "install", "chromium"],
-                    capture_output=True, text=True)
+                    playwright_install_argv(),
+                    capture_output=True, text=True,
+                    **subprocess_kwargs())
                 ok = proc.returncode == 0
                 msg = (proc.stdout or "") + (proc.stderr or "")
             except Exception as e:
@@ -3184,10 +3190,14 @@ class FanqieGUI:
         else:
             tail = msg.strip()[-400:]
             self._log(f"浏览器内核安装失败: {tail}")
+            if is_frozen():
+                how = "fanqie-cli.exe --install-browser"
+            else:
+                how = "python -m playwright install chromium"
             messagebox.showerror(
                 "安装失败",
                 "自动安装未成功，请手动在命令行运行：\n"
-                "    python -m playwright install chromium\n\n"
+                f"    {how}\n\n"
                 f"错误信息（末尾）：\n{tail}")
 
     # -----------------------------------------------------------------------
@@ -5886,14 +5896,15 @@ class FanqieGUI:
         book_id = self._tool_precheck()
         if not book_id:
             return
-        script = SCRIPT_DIR / "tools" / name / (name + ".py")
-        # -u：子进程的输出必须实时到。管道下 Python 默认按块缓冲，不加 -u
-        # 的话进度会攒在缓冲区里一次性吐出来，界面看着还是「没动」——
-        # 那正是这次要解决的事。
+        # 源码跑 tools/<name>/<name>.py；打成 exe 后没有独立解释器，
+        # 改走 fanqie-cli 的同名子命令（实现仍是同一份工具模块）。
+        # -u / PYTHONUNBUFFERED：子进程的输出必须实时到。管道下 Python
+        # 默认按块缓冲，不关的话进度会攒在缓冲区里一次性吐出来，界面看着
+        # 还是「没动」——那正是这次要解决的事。
         cdir = self._chapters_dir_for_tools()
         if not cdir:
             return
-        base = [sys.executable, "-u", str(script), "--book-id", book_id,
+        base = tool_subprocess_argv(name) + ["--book-id", book_id,
                 "--content-dir", cdir]
         if self.headless_var.get():
             base.append("--headless")
@@ -5911,12 +5922,13 @@ class FanqieGUI:
             def work():
                 buf = []
                 try:
-                    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                    env = dict(os.environ, PYTHONIOENCODING="utf-8",
+                               PYTHONUNBUFFERED="1")
                     proc = subprocess.Popen(
                         base + state["extra"] + list(more),
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, encoding="utf-8", errors="replace",
-                        cwd=str(SCRIPT_DIR), env=env)
+                        cwd=str(SCRIPT_DIR), env=env, **subprocess_kwargs())
                     # 6 小时上限照旧（原来靠 subprocess.run 的 timeout=）：
                     # 改成流式读就拿不到那个参数了，用看门狗线程补上。
                     timed_out = []

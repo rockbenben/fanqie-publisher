@@ -87,7 +87,7 @@ jobs:
       - run: pip install pyflakes
       # pyflakes 而不是 flake8/ruff：这个仓库不追求风格统一，只要
       # 未使用的导入、未定义的名字、拼错的变量这类真错误。
-      - run: pyflakes fanqie_gui.py fanqie_upload.py tools/*/*.py tests/*.py
+      - run: pyflakes fanqie_gui.py fanqie_upload.py fanqie_app.py build_exe.py tools/*/*.py tests/*.py
 
   # 需要浏览器内核的 DOM 夹具测试：手动触发，不进每次推送。
   browser-tests:
