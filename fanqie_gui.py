@@ -224,13 +224,10 @@ CLR_FIELD    = "#FFFFFF"   # 输入框/文本面板
 CLR_INK      = "#241F1A"   # 主文字
 CLR_INK_SOFT = "#6E675D"   # 次要文字 / 说明
 CLR_HAIRLINE = "#E2DBCF"   # 发丝分隔线 / 卡片描边
-CLR_TOMATO   = "#D8402B"   # 番茄红：品牌带 + 主按钮 + 当前步骤
+CLR_TOMATO   = "#CF3D29"   # 番茄红：品牌带 + 主按钮 + 当前步骤
 CLR_TOMATO_D = "#B02E1D"   # 番茄红按下 / 链接
-CLR_SCHED    = "#E5822A"   # 排期橙：排期 / 定时 / 进度（连载节奏）
-CLR_SCHED_D  = "#C0691A"
-# 排期橙的正文变体：CLR_SCHED 在暖白底上只有 2.69:1，当正文用读不清。
-# 这个值同色相同饱和、只压低明度，实测 4.58:1 过 WCAG AA(4.5)。
-# 平台状态/倒计时这类小字状态用它，别直接用 CLR_SCHED。
+# 排期橙：进度与装饰 3.10:1（相对进度槽），正文 4.58:1（相对暖白底）。
+CLR_SCHED    = "#C56A20"
 CLR_SCHED_TX = "#C44E00"
 CLR_BTN_BG   = "#F0ECE4"   # 普通按钮底
 CLR_TAB_BG   = "#EDE8DF"   # 未选中的标签页底
@@ -714,7 +711,7 @@ class FanqieGUI:
         style.configure("Sec.TLabel", background=CLR_BASE, foreground=CLR_INK,
                         font=(ff, 11, "bold"))
         style.configure("SecSched.TLabel", background=CLR_BASE,
-                        foreground=CLR_SCHED_D, font=(ff, 11, "bold"))
+                        foreground=CLR_SCHED_TX, font=(ff, 11, "bold"))
         style.configure("Cap.TLabel", background=CLR_BASE,
                         foreground=CLR_INK_SOFT, font=(ff, 9))
 
@@ -1369,7 +1366,7 @@ class FanqieGUI:
             "选文件夹 → 开始上传）。\n点它等于点了界面上那颗真按钮，"
             "不是另走一套逻辑。")
         self.lbl_next_step = ttk.Label(
-            row_next, text="", foreground=CLR_SCHED_D, font=(ff, 9))
+            row_next, text="", foreground=CLR_SCHED_TX, font=(ff, 9))
         self.lbl_next_step.pack(side="left", fill="x", expand=True)
 
         # 收起后的细长再入口：左边一个链接（点开引导栏）+ 右边那颗「下一步」。
@@ -1762,7 +1759,7 @@ class FanqieGUI:
             body,
             text="提示：登录框里填的是「本地账号名称」（用于区分多个账号），"
                  "不是番茄笔名；真正的登录在浏览器里完成。",
-            font=(self._ff, 9), foreground=CLR_SCHED_D, wraplength=420,
+            font=(self._ff, 9), foreground=CLR_SCHED_TX, wraplength=420,
             justify="left").pack(anchor="w", pady=(10, 12))
         btn_row = ttk.Frame(body)
         btn_row.pack(fill="x")
@@ -3051,7 +3048,7 @@ class FanqieGUI:
 
         ttk.Label(body, text="⏳ 请在浏览器中登录",
                   font=(self._ff, 12, "bold"),
-                  foreground=CLR_SCHED_D).pack(anchor="w", pady=(0, 6))
+                  foreground=CLR_SCHED_TX).pack(anchor="w", pady=(0, 6))
         ttk.Label(body, justify="left", font=(self._ff, 9),
                   foreground=CLR_INK_SOFT,
                   text="在浏览器里登录番茄账号（没有账号请先注册并开通作家），\n"

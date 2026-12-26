@@ -48,6 +48,17 @@ def check(name, cond, detail=""):
         print(f"  FAIL  {name}  {detail}")
 
 
+def contrast_ratio(root, foreground, background):
+    """以实际 Tk 解析的颜色计算 WCAG 相对亮度，避免主题名称与硬编码不一致。"""
+    def luminance(color):
+        rgb = [channel / 65535 for channel in root.winfo_rgb(color)]
+        rgb = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+               for v in rgb]
+        return sum(v * weight for v, weight in zip(rgb, (0.2126, 0.7152, 0.0722)))
+    a, b = sorted((luminance(foreground), luminance(background)))
+    return (b + 0.05) / (a + 0.05)
+
+
 def main():
     # 有没有显示环境？Tk 起不来就跳过，别把 headless 机器判成失败。
     probe = None
@@ -70,6 +81,18 @@ def main():
         check("新配置默认关闭自动建卷", not app.auto_vol_var.get())
         app.root.update_idletasks()
         check("GUI 构造成功（初始化不崩）", True)
+        # 主操作文字、排期标题和进度条在实际 clam 样式中的可读性。
+        style = fanqie_gui.ttk.Style(app.root)
+        for role, style_name, foreground, background, threshold in (
+            ("主操作", "Primary.TButton", "foreground", "background", 4.5),
+            ("排期标题", "SecSched.TLabel", "foreground", "background", 4.5),
+            ("进度条", "Horizontal.TProgressbar", "background", "troughcolor", 3.0),
+        ):
+            ratio = contrast_ratio(app.root, style.lookup(style_name, foreground),
+                                   style.lookup(style_name, background))
+            check(f"{role}对比度 ≥ {threshold}", ratio >= threshold, f"{ratio:.3f}:1")
+        ratio = contrast_ratio(app.root, fanqie_gui.CLR_TOMATO, fanqie_gui.CLR_BASE)
+        check("当前引导步骤文字对比度 ≥ 4.5", ratio >= 4.5, f"{ratio:.3f}:1")
         txt = app.btn_audit.cget("text")
         check("审计按钮文案是预期的两种之一",
               txt in (fanqie_gui.BTN_AUDIT, f"{fanqie_gui.BTN_AUDIT} ⚠"), repr(txt))
