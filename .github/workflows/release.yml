@@ -6,10 +6,17 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  preflight:
+    if: ${{ !github.event.deleted }}
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: preflight
+    permissions:
+      contents: write
     name: Create GitHub Release
     runs-on: ubuntu-latest
     steps:
@@ -20,8 +27,18 @@ jobs:
       - name: Publish Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "${{ github.ref_name }}" \
+          # A successful rerun should preserve manually edited release notes.
+          if state=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$state" = false ]; then
+              echo "Release $RELEASE_TAG already published"
+              exit 0
+            fi
+            echo "::error::Release $RELEASE_TAG exists as a draft; review it before publishing."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            --title "$RELEASE_TAG" \
             --generate-notes \
             --verify-tag
